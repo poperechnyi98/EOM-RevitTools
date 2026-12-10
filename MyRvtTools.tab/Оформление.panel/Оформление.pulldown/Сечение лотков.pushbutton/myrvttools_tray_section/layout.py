@@ -16,7 +16,7 @@ class PlacedCable(namedtuple('PlacedCable', 'cable x y position group_repeat rol
 
 
 Layout = namedtuple('Layout', 'cables width height overflow_width overflow_height')
-Group = namedtuple('Group', 'method cable_class cables')
+Group = namedtuple('Group', 'method cable_class cables half_pe')
 _TIER_COUNTS = ((), (1,), (2,), (2, 1), (2, 2), (3, 2), (3, 2, 1),
                 (3, 2, 2), (3, 3, 2), (4, 3, 2))
 _EPSILON = 1e-9
@@ -104,7 +104,16 @@ def _groups(section):
                 numbered = [item._replace(cable=cable, group_repeat=group_repeat,
                                           position=u'{}.{}'.format(position, index))
                             for index, item in enumerate(pattern, start)]
-                yield Group(line.method, 1, numbered)
+                half_pe = line.half_pe
+                if line.method == 1 and line.cable_count == 5:
+                    # Preserve the PE and N position numbers from the existing pattern.
+                    pe, neutral = numbered[-2:]
+                    pe_cable = half_pe._replace(group_name=cable.group_name) if half_pe else cable
+                    radius = pe_cable.diameter / 2.0
+                    tangent = _tangent_offset(neutral.radius + radius, neutral.y - radius)
+                    numbered[-2] = pe._replace(cable=pe_cable, x=neutral.x + tangent, y=radius)
+                    half_pe = None
+                yield Group(line.method, 1, numbered, half_pe)
             position += 1
     for line in section.lines:
         if line.method in (3, 4):
@@ -112,13 +121,13 @@ def _groups(section):
                 radius = cable.diameter / 2.0
                 for _ in range(line.cable_count):
                     placed = PlacedCable(cable, radius, radius, u'{}'.format(position), None, None)
-                    yield Group(line.method, 2, [placed])
+                    yield Group(line.method, 2, [placed], None)
                     position += 1
     for bundle in section.bundles:
         cables = _bundle(bundle.cables)
         numbered = [item._replace(position=u'{}'.format(index))
                     for index, item in enumerate(cables, position)]
-        yield Group(None, 3, numbered)
+        yield Group(None, 3, numbered, None)
         position += len(cables)
 
 
@@ -134,6 +143,10 @@ def _shift(placed, previous, group, occupied_width):
         return 0.0
     gap = _gap(previous, group)
     if gap:
+        if group.cable_class == 1:
+            right_phase = max(item.x + item.radius for item in previous.cables
+                              if item.role == 'phase')
+            return max(occupied_width, right_phase + 2.0 * gap)
         return occupied_width + gap
     offset = 0.0
     for item in group.cables:
@@ -150,15 +163,25 @@ def plan_layout(section):
     if section.errors:
         raise ValueError(u'Сначала исправьте ошибки выбранного листа.')
     placed = []
+    half_pe_updates = []
     previous = None
     width = 0.0
     for group in _groups(section):
         offset = _shift(placed, previous, group, width)
         new_items = [item._replace(x=item.x + offset) for item in group.cables]
+        if group.half_pe is not None:
+            pe, neutral = new_items[-2:]
+            cable = group.half_pe._replace(group_name=pe.cable.group_name)
+            radius = cable.diameter / 2.0
+            y = neutral.y + _tangent_offset(neutral.radius + radius, neutral.x - pe.x)
+            half_pe_updates.append((len(placed) + len(new_items) - 2, pe._replace(cable=cable, y=y)))
         placed.extend(new_items)
         width = max(width, _right(new_items))
-        previous = group
+        previous = group._replace(cables=new_items)
     height = max(item.y + item.radius for item in placed)
+    # Keep the original groups and clearances when placing neighbouring conductors.
+    for index, item in half_pe_updates:
+        placed[index] = item
     inner_width = section.width - 2 * TRAY_THICKNESS
     inner_height = section.height - section.support_height
     return Layout(placed, width, height, max(0.0, width - inner_width),

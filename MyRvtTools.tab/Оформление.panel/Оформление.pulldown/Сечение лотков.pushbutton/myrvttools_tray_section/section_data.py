@@ -8,14 +8,14 @@ from .workbook import CellError
 
 
 Cable = namedtuple('Cable', 'diameter cores section group_name')
-Line = namedtuple('Line', 'method cable_count cables split_groups')
+Line = namedtuple('Line', 'method cable_count cables split_groups half_pe')
 Bundle = namedtuple('Bundle', 'number cables')
 TRAY_THICKNESS = 1.5
 LADDER_STEP = 19.0
 
 
 class Section(namedtuple('Section', 'name width height required_width lines bundles errors '
-                         'count is_ladder fill_percent is_fire_resistant')):
+                         'count is_ladder fill_percent is_fire_resistant pe_errors')):
     __slots__ = ()
 
     @property
@@ -31,6 +31,7 @@ _BUNDLE_TITLE = re.compile(u'пучок\\s*№\\s*(\\d+)', re.IGNORECASE)
 _HEADERS = (('D', u'кол-во кл'), ('E', u'кол-во кабел'),
             ('F', u'кол-во жил'), ('H', u'сечение'), ('I', u'одного кабеля'),
             ('J', u'способ укладки'))
+_PE_HEADERS = (('Z', u'pe/2'), ('AA', u'сечение pe'), ('AB', u'диаметр pe'))
 
 _GROUP_SEPARATOR = re.compile(u'[;,](?:[^\\S\\n]*\\n)*|\\n')
 
@@ -109,9 +110,11 @@ def _group_names(value, count):
 
 
 class _SheetParser(object):
-    def __init__(self, source):
+    def __init__(self, source, new_version):
         self.source = source
+        self.new_version = new_version
         self.errors = []
+        self.pe_errors = []
         self.lines = []
         self.bundles = {}
         self.bundle_headers = {}
@@ -144,7 +147,35 @@ class _SheetParser(object):
             return None
         return code
 
+    def half_pe(self, number, row, flag, method, count, cores, phase_diameter):
+        if flag != u'да':
+            self.error(number, 'Z', row, u'для PE/2 выберите «Да» или «Нет»')
+        elif method not in (1, 2) or cores != 1 or count != 5:
+            self.error(number, 'Z', row, u'для PE/2 нужны 5 одножильных кабелей на КЛ '
+                       u'со способом укладки 1 или 2')
+        else:
+            section = self.number(number, 'AA', row)
+            diameter = self.number(number, 'AB', row)
+            if diameter is not None and diameter > phase_diameter:
+                self.error(number, 'AB', row, u'диаметр PE больше диаметра фазного кабеля')
+            elif None not in (diameter, section):
+                return Cable(diameter, 1, section, u'')
+        return None
+
     def parse_row(self, number, row, bundle):
+        pe_flag = None
+        # The PE/2 dropdown source values (Z40:Z41) sit inside the bundle area.
+        if self.new_version and bundle is None:
+            raw_flag = row.get('Z')
+            flag = _norm(raw_flag)
+            if flag not in (u'', u'нет') or isinstance(raw_flag, CellError):
+                pe_flag = flag
+        first_error = len(self.errors)
+        self.parse_cables(number, row, bundle, pe_flag)
+        if pe_flag is not None:
+            self.pe_errors.extend(self.errors[first_error:])
+
+    def parse_cables(self, number, row, bundle, pe_flag):
         in_bundle = bundle is not None
         qty_col = 'E' if in_bundle else 'D'
         raw_qty = row.get(qty_col)
@@ -162,6 +193,11 @@ class _SheetParser(object):
         count = qty if in_bundle else self.number(number, 'E', row, integer=True)
         if None in (cores, section, diameter, count):
             return
+        half_pe = None
+        if pe_flag is not None:
+            half_pe = self.half_pe(number, row, pe_flag, method, count, cores, diameter)
+            if half_pe is None:
+                return
         if (method in (1, 2)) != (cores == 1):
             self.error(number, 'J', row, u'способ {} несовместим с числом жил {}'.format(method, cores))
             return
@@ -176,7 +212,7 @@ class _SheetParser(object):
         if in_bundle:
             self.bundles[bundle].extend(cables)
         else:
-            self.lines.append(Line(method, count, cables, split_groups))
+            self.lines.append(Line(method, count, cables, split_groups, half_pe))
 
     def tray_kind(self):
         number = self.source.type_row
@@ -257,8 +293,24 @@ class _SheetParser(object):
         if not count and not self.errors:
             self.errors.append(u'На листе нет кабелей для размещения.')
         return Section(source.sheet.name, width, height, required, self.lines, bundles,
-                       self.errors, count, is_ladder, fill_percent, is_fire_resistant)
+                       self.errors, count, is_ladder, fill_percent, is_fire_resistant, self.pe_errors)
 
 
-def parse_section(source):
-    return _SheetParser(source).parse()
+def version_error(source, new_version):
+    header = source.sheet.rows[source.header]
+    missing = [col for col, text in _PE_HEADERS if text not in _norm(header.get(col))]
+    if new_version and len(missing) == len(_PE_HEADERS):
+        return u'Выбран лист старого формата. Укажите «Старая версия».'
+    if new_version and missing:
+        return u'В новом формате проверьте заголовки столбцов {}.'.format(u', '.join(missing))
+    if not new_version and len(missing) < len(_PE_HEADERS):
+        return u'На листе есть столбцы PE/2. Укажите «Новая версия».'
+    return None
+
+
+def parse_section(source, new_version=False):
+    error = version_error(source, new_version)
+    if error:
+        return Section(source.sheet.name, None, None, None, [], [], [error], 0,
+                       None, None, False, [])
+    return _SheetParser(source, new_version).parse()

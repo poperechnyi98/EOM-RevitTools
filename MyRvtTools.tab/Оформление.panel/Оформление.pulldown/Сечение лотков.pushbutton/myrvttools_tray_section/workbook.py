@@ -18,7 +18,8 @@ class Sheet(object):
         self.rows = rows
 
 
-_COLUMNS = frozenset(('A', 'B', 'D', 'E', 'F', 'H', 'I', 'J', 'K', 'L'))
+_COLUMNS = {'A': 0, 'B': 1, 'D': 3, 'E': 4, 'F': 5, 'H': 7, 'I': 8, 'J': 9,
+            'K': 10, 'L': 11, 'Z': 25, 'AA': 26, 'AB': 27}
 _CELL = re.compile(r'^([A-Z]+)([1-9][0-9]*)$')
 _MAIN = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
 _RELS = '{http://schemas.openxmlformats.org/package/2006/relationships}'
@@ -136,8 +137,7 @@ def _read_xls(path):
             rows = {}
             for number in range(sheet.nrows):
                 row = {}
-                for col in _COLUMNS:
-                    offset = ord(col) - ord('A')
+                for col, offset in _COLUMNS.items():
                     if offset >= sheet.row_len(number):
                         continue
                     cell = sheet.cell(number, offset)
@@ -160,8 +160,8 @@ def _read_xls(path):
 
 def read_sheets(path):
     suffix = os.path.splitext(path)[1].lower()
-    if suffix == '.xlsx':
+    if suffix in ('.xlsx', '.xlsm'):
         return _read_xlsx(path)
     if suffix == '.xls':
         return _read_xls(path)
-    raise ValueError(u'Выберите книгу Excel в формате .xlsx или .xls.')
+    raise ValueError(u'Выберите книгу Excel в формате .xlsx, .xlsm или .xls.')

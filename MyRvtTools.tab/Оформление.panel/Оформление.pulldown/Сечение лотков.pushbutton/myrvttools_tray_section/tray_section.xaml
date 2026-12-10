@@ -37,7 +37,6 @@
           <RowDefinition Height="Auto"/>
           <RowDefinition Height="Auto"/>
           <RowDefinition Height="Auto"/>
-          <RowDefinition Height="Auto"/>
           <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
         <TextBlock Text="Файл Excel" Style="{StaticResource H2}" Margin="0,0,0,4"/>
@@ -47,13 +46,29 @@
                    Padding="7,3" VerticalContentAlignment="Center"
                    AutomationProperties.Name="Путь к файлу Excel"/>
         </DockPanel>
-        <TextBlock Grid.Row="2" Text="Расчётный лист" Style="{StaticResource H2}" Margin="0,0,0,4"/>
-        <ComboBox x:Name="sheets" Grid.Row="3" MinHeight="28" MaxDropDownHeight="280"
-                  IsEnabled="False" AutomationProperties.Name="Расчётный лист"/>
-        <CheckBox x:Name="use_group_names" Grid.Row="4" Content="Номера групп заполнены"
+        <Grid Grid.Row="2">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="2*"/>
+          </Grid.ColumnDefinitions>
+          <StackPanel Margin="0,0,12,0">
+            <TextBlock Text="Версия файла" Style="{StaticResource H2}" Margin="0,0,0,4"/>
+            <ComboBox x:Name="version" MinHeight="28" SelectedIndex="0"
+                      AutomationProperties.Name="Версия файла">
+              <ComboBoxItem Content="Старая версия"/>
+              <ComboBoxItem Content="Новая версия"/>
+            </ComboBox>
+          </StackPanel>
+          <StackPanel Grid.Column="1">
+            <TextBlock Text="Расчётный лист" Style="{StaticResource H2}" Margin="0,0,0,4"/>
+            <ComboBox x:Name="sheets" MinHeight="28" MaxDropDownHeight="280"
+                      IsEnabled="False" AutomationProperties.Name="Расчётный лист"/>
+          </StackPanel>
+        </Grid>
+        <CheckBox x:Name="use_group_names" Grid.Row="3" Content="Номера групп заполнены"
                   IsChecked="False" Margin="0,10,0,0" Foreground="{DynamicResource Ink}"
                   ToolTip="Подставить номера групп из столбца K «Название КЛ»."/>
-        <ScrollViewer Grid.Row="5" VerticalScrollBarVisibility="Auto" Margin="0,10,0,0">
+        <ScrollViewer Grid.Row="4" VerticalScrollBarVisibility="Auto" Margin="0,10,0,0">
           <StackPanel>
             <TextBlock x:Name="summary" TextWrapping="Wrap"/>
             <TextBlock x:Name="status" TextWrapping="Wrap" Style="{StaticResource Hint}" Margin="0,4,0,0"

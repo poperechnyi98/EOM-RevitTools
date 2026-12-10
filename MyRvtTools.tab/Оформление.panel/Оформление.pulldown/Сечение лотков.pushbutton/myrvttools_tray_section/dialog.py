@@ -10,6 +10,7 @@ clr.AddReference('PresentationFramework')
 
 from Microsoft.Win32 import OpenFileDialog
 from System import Array, String
+from System.Windows import MessageBox, MessageBoxButton, MessageBoxImage
 from System.Windows.Interop import WindowInteropHelper
 from System.Windows.Markup import XamlReader
 from System.Windows.Media import Brushes
@@ -49,7 +50,7 @@ class TraySectionDialog(object):
         self.window = _load_window('tray_section.xaml')
         if owner:
             WindowInteropHelper(self.window).Owner = owner
-        for name in ('section_view', 'gear', 'browse', 'file_path', 'sheets', 'use_group_names',
+        for name in ('section_view', 'gear', 'browse', 'file_path', 'version', 'sheets', 'use_group_names',
                      'summary', 'status', 'build'):
             setattr(self, name, self.window.FindName(name))
         self.section_view.Text = view_name
@@ -67,6 +68,7 @@ class TraySectionDialog(object):
         self.result = None
         self.browse.Click += self._browse
         self.gear.Click += self._settings
+        self.version.SelectionChanged += self._select
         self.sheets.SelectionChanged += self._select
         self.build.Click += self._build
         self.window.Loaded += self._focus
@@ -130,7 +132,7 @@ class TraySectionDialog(object):
     def _browse(self, sender, args):
         picker = OpenFileDialog()
         picker.Title = u'Выберите расчёт лотков'
-        picker.Filter = u'Книги Excel (*.xlsx;*.xls)|*.xlsx;*.xls'
+        picker.Filter = u'Книги Excel (*.xlsx;*.xlsm;*.xls)|*.xlsx;*.xlsm;*.xls'
         picker.CheckFileExists = True
         if picker.ShowDialog(self.window) != True:
             return
@@ -162,7 +164,7 @@ class TraySectionDialog(object):
         index = self.sheets.SelectedIndex
         if index < 0 or index >= len(self.sources):
             return
-        section = parse_section(self.sources[index])
+        section = parse_section(self.sources[index], new_version=self.version.SelectedIndex == 1)
         self.section = section
         dimensions = u''
         if section.width is not None and section.height is not None:
@@ -170,6 +172,11 @@ class TraySectionDialog(object):
         if section.errors:
             self.summary.Text = dimensions
             self._status(u'Лист «{}»\n{}'.format(section.name, u'\n'.join(section.errors)), True)
+            if section.pe_errors:
+                message = u'Лист «{}»\n\n{}\n\nИсправьте строки в Excel, пересчитайте и сохраните книгу. Затем откройте её снова.'.format(
+                    section.name, u'\n'.join(section.pe_errors))
+                MessageBox.Show(self.window, message, u'Ошибка в данных PE/2',
+                                MessageBoxButton.OK, MessageBoxImage.Error)
             return
         self.summary.Text = u'{}   ·   Кабелей: {}   ·   Заполнение: {}'.format(
             dimensions, section.count, fill_label(section.fill_percent))
