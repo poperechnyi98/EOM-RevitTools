@@ -2,6 +2,7 @@
 """View Manager-style room search and parameter settings."""
 import io
 import os
+import uuid
 from collections import Counter
 
 import clr
@@ -18,6 +19,7 @@ from System.Windows.Input import Key
 from System.Windows.Interop import WindowInteropHelper
 from System.Windows.Markup import XamlReader
 from System.Windows.Threading import DispatcherTimer
+from Autodesk.Revit.UI import ExternalEvent, ExternalEventRequest, IExternalEventHandler
 from pyrevit import forms
 
 from eomtools_room_search import rooms, search
@@ -31,12 +33,15 @@ def _read(name):
         return stream.read()
 
 
-class RoomSearch(object):
-    def __init__(self, sources, config, save_config, model_title, owner):
+class RoomSearch(IExternalEventHandler):
+    __namespace__ = 'EOM.RoomSearch.N' + uuid.uuid4().hex
+
+    def __init__(self, sources, config, save_config, doc, owner):
         self.sources = sources
         self.config = config
         self.save_config = save_config
-        self.result = None
+        self.doc = doc
+        self.pending = None
         self.visible = []
         self.entries = []
         self.window = XamlReader.Parse(_read('room_search.xaml').replace(
@@ -46,7 +51,7 @@ class RoomSearch(object):
         for name in ('context', 'gear', 'settings', 'first', 'second', 'save', 'cancel_settings',
                      'field_hint', 'query', 'source', 'results', 'status', 'show_result'):
             setattr(self, name, self.window.FindName(name))
-        self.context.Text = model_title
+        self.context.Text = doc.Title
         self.source.ItemsSource = Array[String]([u'Все модели'] + [item.title for item in sources])
         self.source.SelectedIndex = 0
         self.labels = {}
@@ -62,7 +67,9 @@ class RoomSearch(object):
         self.timer = DispatcherTimer()
         self.timer.Interval = TimeSpan.FromMilliseconds(160)
         self.timer.Tick += self._refresh_timer
-        self.window.Closed += self._stop_timer
+        self.window.Closed += self._closed
+        self.window.PreviewKeyDown += self._escape
+        self.window.FindName('close_search').Click += self._close
         self.window.Loaded += self._focus_query
         self.gear.Click += self._toggle_settings
         self.first.SelectionChanged += self._update_second
@@ -76,6 +83,7 @@ class RoomSearch(object):
         self.results.MouseDoubleClick += self._open_row
         self.show_result.Click += self._open
         self._update_fields()
+        self.event = ExternalEvent.Create(self)
 
     def _selected_sources(self):
         index = self.source.SelectedIndex
@@ -87,11 +95,13 @@ class RoomSearch(object):
         self._refresh()
 
     def _index_rooms(self):
+        entries = []
         for source in self._selected_sources():
             for room in source.rooms:
                 values = room.search_values(self.fields, source.parameter_ids)
-                self.entries.append((room, tuple(search.normalize(value) for value in values),
+                entries.append((room, tuple(search.normalize(value) for value in values),
                                      values, source.placements))
+        self.entries = entries
 
     def _focus_query(self, sender, args):
         self.query.Focus()
@@ -158,11 +168,26 @@ class RoomSearch(object):
         self._close_settings(sender, args)
 
     def _schedule_refresh(self, sender, args):
+        if self.pending == 'refresh_open':
+            self.pending = 'refresh'
         self.timer.Stop()
         self.timer.Start()
 
-    def _stop_timer(self, sender, args):
+    def _escape(self, sender, args):
+        if args.Key == Key.Escape:
+            args.Handled = True
+            if self.settings.Visibility == Visibility.Visible:
+                self._close_settings(sender, args)
+            else:
+                self.window.Close()
+
+    def _close(self, sender, args):
+        self.window.Close()
+
+    def _closed(self, sender, args):
         self.timer.Stop()
+        self.pending = None
+        self.event.Dispose()
 
     def _refresh_timer(self, sender, args):
         self._refresh()
@@ -171,7 +196,18 @@ class RoomSearch(object):
         self.timer.Stop()
         query = self.query.Text
         if search.normalize(query) and not self.entries:
-            self._index_rooms()
+            # Custom parameters require a Revit API context.
+            self.visible = []
+            self.results.ItemsSource = None
+            self.status.Text = u'Поиск…'
+            if isinstance(self.pending, tuple):
+                self.timer.Start()
+                return
+            self._request('refresh')
+            return
+        self._fill_table(query)
+
+    def _fill_table(self, query):
         table = DataTable()
         for name in ('Room', 'Values', 'Level', 'Source'):
             table.Columns.Add(name)
@@ -198,7 +234,7 @@ class RoomSearch(object):
         self._selection_changed(None, None)
 
     def _selection_changed(self, sender, args):
-        self.show_result.IsEnabled = self.results.SelectedIndex >= 0
+        self.show_result.IsEnabled = self.pending is None and self.results.SelectedIndex >= 0
 
     def _open_row(self, sender, args):
         if ItemsControl.ContainerFromElement(self.results, args.OriginalSource) is not None:
@@ -210,13 +246,67 @@ class RoomSearch(object):
             args.Handled = True
 
     def _open(self, sender, args):
+        if self.pending == 'refresh':
+            self.pending = 'refresh_open'
+            return
+        if self.pending is not None:
+            return
         if self.timer.IsEnabled:
+            self.timer.Stop()
+            if search.normalize(self.query.Text) and not self.entries:
+                self._request('refresh_open')
+                return
             self._refresh()
         index = self.results.SelectedIndex
         if 0 <= index < len(self.visible):
-            self.result = self.visible[index]
-            self.window.Close()
+            self._request(self.visible[index])
+
+    def _request(self, action):
+        if self.pending is not None:
+            return
+        self.pending = action
+        self.show_result.IsEnabled = False
+        try:
+            result = self.event.Raise()
+            if result in (ExternalEventRequest.Accepted, ExternalEventRequest.Pending):
+                return
+            self.status.Text = u'Revit занят. Повторите попытку.'
+        except Exception as exc:
+            self.status.Text = u'{}'.format(exc)
+        self.pending = None
+        self._selection_changed(None, None)
+
+    def GetName(self):
+        return 'MyRvtTools Room Search'
+
+    def Execute(self, uiapp):
+        action = self.pending
+        if action is None:
+            return
+        try:
+            uidoc = uiapp.ActiveUIDocument
+            if not self.doc.IsValidObject or uidoc is None or uidoc.Document != self.doc:
+                self.status.Text = u'Вернитесь в исходный проект или откройте поиск заново.'
+                return
+            if action in ('refresh', 'refresh_open'):
+                self.timer.Stop()
+                if search.normalize(self.query.Text):
+                    self._index_rooms()
+                self._fill_table(self.query.Text)
+                if action == 'refresh' or not self.visible:
+                    return
+                action = self.visible[self.results.SelectedIndex]
+            room, link = action
+            if not room.element.IsValidObject or (link is not None and
+                    (not link.IsValidObject or link.GetLinkDocument() != room.element.Document)):
+                raise ValueError(u'Помещение или связь недоступны. Откройте поиск заново.')
+            rooms.show_in_view(uidoc, room, link)
+            self.status.Text = u'Найдено: {}'.format(len(self.visible))
+        except Exception as exc:
+            self.status.Text = u'{}'.format(exc)
+        finally:
+            self.pending = None
+            self._selection_changed(None, None)
 
     def show(self):
-        self.window.ShowDialog()
-        return self.result
+        self.window.Show()

@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """Search rooms in the host model and its loaded links."""
+__persistentengine__ = True
+
 import os
 import sys
 
@@ -30,10 +32,8 @@ def run():
             return
         config = script.get_config('eomlab_find_rooms')
         window = dialog.RoomSearch(sources, config, script.save_config,
-                                   uidoc.Document.Title, uiapp.MainWindowHandle)
-        result = window.show()
-        if result is not None:
-            rooms.show_in_view(uidoc, result[0], result[1])
+                                   uidoc.Document, uiapp.MainWindowHandle)
+        window.show()
     except Exception as exc:
         forms.alert(u'{}'.format(exc), title=dialog.TITLE)
 

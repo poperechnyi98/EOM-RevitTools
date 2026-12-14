@@ -129,7 +129,7 @@
             Margin="0,10,0,0" Padding="0,8,0,0">
       <DockPanel LastChildFill="True">
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-          <Button Content="Закрыть" IsCancel="True" Margin="0,0,6,0"/>
+          <Button x:Name="close_search" Content="Закрыть" Margin="0,0,6,0"/>
           <Button x:Name="show_result" Content="Показать на виде" Style="{StaticResource Primary}"
                   IsEnabled="False"/>
         </StackPanel>
