@@ -35,16 +35,4 @@ def run(uiapp):
         forms.alert(u'В активной модели нет загруженных Revit-связей.',
                     title=u'MyRvtTools — Координационные виды')
         return
-    selection = dialog.show(rows, doc, view, getattr(uiapp, 'MainWindowHandle', None))
-    if selection.get('rows') is None:
-        return
-    try:
-        count = backend.apply_document(doc, selection['rows'], selection['workset'],
-                                        False,
-                                        selection.get('clear_rows') or [])
-    except Exception as exc:
-        forms.alert(u'Настройки не применены:\n\n{}'.format(exc),
-                    title=u'MyRvtTools — Координационные виды')
-        return
-    forms.alert(u'Настроено связей: {}\n\nЦелевой вид: {}'.format(count, link_views.safe_name(view)),
-                title=u'MyRvtTools — Координационные виды')
+    dialog.show(rows, doc, view, getattr(uiapp, 'MainWindowHandle', None))

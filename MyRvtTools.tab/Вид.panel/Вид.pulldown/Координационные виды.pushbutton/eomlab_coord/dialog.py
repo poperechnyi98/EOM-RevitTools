@@ -4,6 +4,7 @@ import io
 import json
 import os
 import hashlib
+import uuid
 
 import clr
 clr.AddReference('PresentationFramework')
@@ -22,6 +23,7 @@ from System.Windows.Forms import ColorDialog, DialogResult
 from System.Drawing import Color as DrawingColor
 from Microsoft.Win32 import OpenFileDialog, SaveFileDialog
 from pyrevit import forms
+from Autodesk.Revit.UI import ExternalEvent, ExternalEventRequest, IExternalEventHandler
 
 from eomlab_coord import backend, link_views, text_search
 
@@ -86,7 +88,9 @@ def _choose_color(current):
         picker.Dispose()
 
 
-class Controller(object):
+class Controller(IExternalEventHandler):
+    __namespace__ = 'EOM.CoordinationViews.N' + uuid.uuid4().hex
+
     def __init__(self, rows, doc, host_view, owner_hwnd=None):
         self.rows = rows
         self.doc = doc
@@ -104,6 +108,20 @@ class Controller(object):
         self.colors = {}
         self.color_order = []
         self._changing_groups = False
+        # Snapshot display data in the command context. WPF callbacks must
+        # not query Revit elements while the user is working on the plan.
+        self.profile_path = self._autosave_path()
+        self.labels = {}
+        for row in rows:
+            row['legacy_keys'] = [u'{}#{}'.format(row['model_key'], _id_value(link.Id))
+                                  for link in row['instances']]
+            for view in list(row['views']) + [row.get('current_view')]:
+                if view is not None:
+                    self.labels[id(view)] = (link_views.safe_name(view),
+                                             link_views.display_view_name(view),
+                                             unicode(view.ViewType))
+        self.pending = False
+        self.closed = False
         self._load_defaults()
         self._wire()
         _set_text(self.root.FindName('context_label'),
@@ -112,6 +130,9 @@ class Controller(object):
         self.render_links()
         self.render_views()
         self.render_color_tabs()
+
+        self.event = ExternalEvent.Create(self)
+        self.win.Closed += self._closed
 
     def _row_key(self, row):
         return u'{}#type:{}'.format(row['model_key'], _id_value(row['link'].GetTypeId()))
@@ -148,7 +169,7 @@ class Controller(object):
         return os.path.join(folder, digest + '.json')
 
     def _read_autosave(self):
-        path = self._autosave_path()
+        path = self.profile_path
         if not path or not os.path.isfile(path):
             return None
         try:
@@ -158,7 +179,7 @@ class Controller(object):
             return None
 
     def _write_autosave(self):
-        path = self._autosave_path()
+        path = self.profile_path
         if not path:
             return
         try:
@@ -195,13 +216,12 @@ class Controller(object):
             name = item.get('model_name')
             by_name.setdefault(name, []).append(item)
         for row in self.rows:
-            key = self._row_key(row)
+            key = row['profile_key']
             fallback = by_name.get(row['model_name']) or []
             item = links.get(key) or links.get(row['model_key'])
             group_key = key
             if item is None:
-                legacy_keys = [u'{}#{}'.format(row['model_key'], _id_value(link.Id))
-                               for link in row['instances']]
+                legacy_keys = row['legacy_keys']
                 legacy_keys = [old for old in legacy_keys if isinstance(links.get(old), dict)]
                 chosen = [old for old in legacy_keys if links[old].get('view_name')]
                 if len(set(links[old]['view_name'] for old in chosen)) <= 1 and legacy_keys:
@@ -215,7 +235,7 @@ class Controller(object):
             wanted = item.get('view_name')
             if wanted:
                 row['target'] = next((view for view in row['views']
-                                      if link_views.safe_name(view) == wanted), None)
+                                      if self.labels[id(view)][0] == wanted), None)
             color = item.get('color')
             if isinstance(color, list) and len(color) == 3:
                 self.colors[key] = tuple(int(x) for x in color)
@@ -259,7 +279,7 @@ class Controller(object):
         subtitle.FontSize = 10
         subtitle.Foreground = Brushes.Gray
         target = row.get('target')
-        subtitle.Text = (u'✓ ' + link_views.display_view_name(target)) if target else u'Вид не выбран'
+        subtitle.Text = (u'✓ ' + self.labels[id(target)][1]) if target else u'Вид не выбран'
         panel.Children.Add(title)
         panel.Children.Add(subtitle)
         button.Content = panel
@@ -317,7 +337,7 @@ class Controller(object):
             return
         for row in sorted(configured, key=lambda item: (
                 unicode(item.get('name') or u'').lower(),
-                link_views.display_view_name(item['target']).lower())):
+                self.labels[id(item['target'])][1].lower())):
             button = Button()
             button.Style = self.root.FindResource('Tile')
             button.HorizontalContentAlignment = HorizontalAlignment.Left
@@ -327,7 +347,7 @@ class Controller(object):
             title.Text = unicode(row.get('name') or row.get('model_name') or u'')
             title.FontWeight = FontWeights.SemiBold
             view_text = TextBlock()
-            view_text.Text = link_views.display_view_name(row['target'])
+            view_text.Text = self.labels[id(row['target'])][1]
             view_text.FontSize = 10
             view_text.Foreground = Brushes.Gray
             content.Children.Add(title)
@@ -351,8 +371,8 @@ class Controller(object):
         if not query:
             return row['views']
         return [view for view in row['views']
-                if (text_search.matches(link_views.safe_name(view), query)
-                    or text_search.matches(link_views.display_view_name(view), query))]
+                if (text_search.matches(self.labels[id(view)][0], query)
+                    or text_search.matches(self.labels[id(view)][1], query))]
 
     def render_views(self):
         panel = self.root.FindName('views_panel')
@@ -373,10 +393,10 @@ class Controller(object):
             panel.Children.Add(empty)
         for view in views:
             check = CheckBox()
-            check.Content = link_views.display_view_name(view)
+            check.Content = self.labels[id(view)][1]
             check.Margin = Thickness(2, 3, 2, 3)
             check.IsChecked = self.selected.get('target') is view
-            check.ToolTip = u'{}\nТип: {}'.format(link_views.display_view_name(view), view.ViewType)
+            check.ToolTip = u'{}\nТип: {}'.format(self.labels[id(view)][1], self.labels[id(view)][2])
             check.Checked += lambda sender, args, item=view: self._choose_view(item)
             check.Unchecked += lambda sender, args: self._clear_view(sender, args)
             panel.Children.Add(check)
@@ -423,14 +443,14 @@ class Controller(object):
         for row in [item for item in self.rows if item.get('target') is not None]:
             view = row['target']
             tab = TabItem()
-            tab.Header = u'{} — {}'.format(row['model_name'], link_views.safe_name(view))
+            tab.Header = u'{} — {}'.format(row['model_name'], self.labels[id(view)][0])
             content = StackPanel()
             model = TextBlock()
             model.Text = u'Модель: {}'.format(row['model_name'])
             model.Style = self.root.FindResource('H2')
             content.Children.Add(model)
             view_text = TextBlock()
-            view_text.Text = u'Вид: {}'.format(link_views.safe_name(view))
+            view_text.Text = u'Вид: {}'.format(self.labels[id(view)][0])
             view_text.Style = self.root.FindResource('Hint')
             view_text.Margin = Thickness(0, 4, 0, 12)
             content.Children.Add(view_text)
@@ -482,7 +502,7 @@ class Controller(object):
             header.ColumnDefinitions.Add(ColumnDefinition())
             header.ColumnDefinitions[1].Width = GridLength.Auto
             title = TextBlock()
-            title.Text = u'{} - {}'.format(row['model_name'], link_views.safe_name(view))
+            title.Text = u'{} - {}'.format(row['model_name'], self.labels[id(view)][0])
             Grid.SetColumn(title, 0)
             header.Children.Add(title)
             swatch = Button()
@@ -578,8 +598,8 @@ class Controller(object):
             groups[key] = self.groups.get(key, u'Не в группе')
             target = row.get('target')
             links[key] = {'model_name': row['model_name'],
-                          'view_name': link_views.safe_name(target) if target is not None else None,
-                          'view_type': unicode(target.ViewType) if target is not None else None,
+                          'view_name': self.labels[id(target)][0] if target is not None else None,
+                          'view_type': self.labels[id(target)][2] if target is not None else None,
                           'color': list(self._selection_color(row)) if self._selection_color(row) else None}
         return {'version': 2, 'links': links, 'groups': groups}
 
@@ -609,34 +629,75 @@ class Controller(object):
         except Exception as exc:
             forms.alert(u'Не удалось загрузить профиль:\n{}'.format(exc), title=self.win.Title)
 
+    def _status(self, message):
+        _set_text(self.root.FindName('status_label'), message)
+
+    def _busy(self, value):
+        self.pending = value
+        self.win.IsEnabled = not value
+
     def apply(self, sender, args):
-        chosen = [row for row in self.rows if row.get('target') is not None]
-        clear_rows = [row for row in self.rows
-                      if row.get('cleared') and row.get('target') is None]
-        if not chosen and not clear_rows:
-            forms.alert(u'Выберите хотя бы один координационный вид.', title=self.win.Title)
+        if self.pending or self.closed:
             return
-        failed = []
-        for row in chosen:
-            row.pop('apply_color', None)
+        if not any(row.get('target') is not None or row.get('cleared') for row in self.rows):
+            self._status(u'Выберите хотя бы один координационный вид.')
+            return
+        self._busy(True)
+        self._status(u'Применение настроек…')
+        try:
+            if self.event.Raise() in (ExternalEventRequest.Accepted, ExternalEventRequest.Pending):
+                return
+            self._status(u'Revit занят. Повторите применение.')
+        except Exception as exc:
+            self._status(u'Не удалось передать запрос в Revit: {}'.format(exc))
+        self._busy(False)
+
+    def GetName(self):
+        return 'MyRvtTools - Coordination Views'
+
+    def Execute(self, uiapp):
+        if self.closed or not self.pending:
+            return
+        try:
+            uidoc = uiapp.ActiveUIDocument
+            if (not self.doc.IsValidObject or not self.host_view.IsValidObject
+                    or uidoc is None or uidoc.Document != self.doc
+                    or uidoc.ActiveView is None or uidoc.ActiveView.Id != self.host_view.Id):
+                self._status(u'Вернитесь на исходный вид или откройте команду заново на нужном виде.')
+                return
+            chosen = [row for row in self.rows if row.get('target') is not None]
+            cleared = [row for row in self.rows
+                       if row.get('cleared') and row.get('target') is None]
+            for row in chosen + cleared:
+                row.pop('apply_color', None)
+                if (not row['link'].IsValidObject or self._row_key(row) != row['profile_key']
+                        or (row.get('target') is not None and not row['target'].IsValidObject)):
+                    raise ValueError(u'Связь изменилась. Откройте команду заново.')
+            count = backend.apply_document(self.doc, chosen, backend.DEFAULT_WORKSET,
+                                           False, cleared)
+            for row in chosen + cleared:
+                target = row.get('target')
+                row['current_view'] = target
+                row['current'] = self.labels[id(target)][0] if target is not None else u'По основному виду'
+                row['cleared'] = False
+            self._write_autosave()
+            self._status(u'Применено. Связей: {}'.format(count))
             try:
-                backend.validate(row, backend.DEFAULT_WORKSET, False)
-            except Exception as exc:
-                failed.append(u'{}: {}'.format(row['name'], exc))
-        if failed:
-            forms.alert(u'Проверка настроек:\n\n' + u'\n'.join(failed[:12]), title=self.win.Title)
-            return
-        self.result = {'rows': chosen, 'clear_rows': clear_rows,
-                       'workset': backend.DEFAULT_WORKSET}
-        self._write_autosave()
-        self.win.Close()
+                uidoc.RefreshActiveView()
+            except Exception:
+                self._status(u'Настройки применены. Обновите вид вручную.')
+        except Exception as exc:
+            self._status(u'Настройки не применены: {}'.format(exc))
+        finally:
+            self._busy(False)
+
+    def _closed(self, sender, args):
+        self.closed = True
+        self.event.Dispose()
 
     def show(self):
-        self.result = {'rows': None, 'clear_rows': [],
-                       'workset': backend.DEFAULT_WORKSET}
-        self.win.ShowDialog()
-        return self.result
+        self.win.Show()
 
 
 def show(rows, doc, host_view, owner_hwnd=None):
-    return Controller(rows, doc, host_view, owner_hwnd).show()
+    Controller(rows, doc, host_view, owner_hwnd).show()

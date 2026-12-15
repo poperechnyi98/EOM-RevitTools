@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """Configure linked coordination views on the active Revit view."""
+__persistentengine__ = True
+
 import os
 import sys
 

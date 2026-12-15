@@ -114,10 +114,10 @@
     <Grid>
       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
       <StackPanel>
-        <TextBlock x:Name="status_label" Style="{StaticResource Hint}" Margin="0,4,0,0"/>
+        <TextBlock x:Name="status_label" TextWrapping="Wrap" Style="{StaticResource Hint}" Margin="0,4,0,0"/>
       </StackPanel>
       <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Bottom">
-        <Button x:Name="cancel_button" Content="Отмена" Margin="0,0,6,0"/>
+        <Button x:Name="cancel_button" Content="Закрыть" Margin="0,0,6,0"/>
         <Button x:Name="apply_button" Content="Применить" Style="{StaticResource Primary}"/>
       </StackPanel>
     </Grid>
