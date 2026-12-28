@@ -1,45 +1,23 @@
 # -*- coding: utf-8 -*-
-"""View Manager, вкладка «Цвета»: окраска по рабочим наборам, в том числе внутри связей.
-
-Вызывать только из контекста Revit API (ExternalEvent, Idling).
-
-Как красим. Для каждого включённого рабочего набора создаётся фильтр вида
-``3_ВСЕ_РБ_<имя РБ>`` (правило отдела: 3 — фильтр, ВСЕ — все категории, РБ — по чему
-фильтруем, дальше слово) с условием «Рабочий набор = <имя>». Фильтр вида действует
-на нашу модель и на все связи «По основному виду» — Revit проверяет имя рабочего
-набора и у элементов внутри связей (проверено тестом).
-
-Одинаковый РБ у нас и в связи (например, 2_КНК у нас и у СС) различаем параметром
-из настройки (по умолчанию SMNX_Фильтр — у наших элементов заполнен, у смежников нет):
-- наш:   «РБ = имя» и «параметр заполнен» → ``3_ВСЕ_РБ_<имя>``
-- связи: «РБ = имя»                       → ``3_ВСЕ_РБ_<имя>_связь``
-Фильтр связи всегда ставится НИЖЕ нашего: при пересечении в Revit побеждает верхний,
-поэтому наши элементы (параметр заполнен) получают наш цвет, остальные — цвет связи.
-Условие «параметр пуст» не годится: у смежников параметра может не быть вовсе.
-
-Условие по рабочему набору сравнивает ИМЯ (строковое правило), поэтому работает и
-внутри связей; окно «Фильтры» Revit показывает такое условие пустым — это нормально.
-
-Фильтры пишутся в вид или в его шаблон (если шаблон управляет фильтрами и это
-разрешено). «Снять» убирает с вида/шаблона только фильтры с префиксом ``3_ВСЕ_РБ_``;
-сами элементы фильтров остаются в модели — ими могут пользоваться другие виды.
-"""
+"""Один фильтр по имени РБ либо визуальная раскраска по файлам."""
 try:
     unicode
 except NameError:
     unicode = str
 
+from copy import deepcopy
 from Autodesk.Revit.DB import (
     BuiltInParameter, Color, ElementId, ElementParameterFilter, FilteredElementCollector,
     FilteredWorksetCollector, FillPatternElement, FilterRule, OverrideGraphicSettings,
-    ParameterElement, ParameterFilterElement, ParameterFilterRuleFactory,
+    TransactionGroup, TransactionStatus, View, ParameterFilterElement, ParameterFilterRuleFactory,
     ParameterFilterUtilities, RevitLinkInstance, WorksetKind)
 from System.Collections.Generic import List
 
-from eomtools import vm_revit
+from eomtools import vm_revit, vm_scheme, vm_dc
 from eomtools.vm_revit import ViewManagerError, _id_value
 
 PREFIX = u'3_ВСЕ_РБ_'
+COMMON_SUFFIX = u'_общий_VM'
 LINK_SUFFIX = u'_связь'
 BAD_CHARS = u'{}[]:\\|;<>?`~'
 
@@ -49,7 +27,7 @@ def scan(doc):
     """Рабочие наборы нашей модели и загруженных связей.
 
     {'own': [имена], 'links': [{'title': имя файла связи, 'worksets': [имена]}]}"""
-    result = {'own': [], 'links': []}
+    result = {'own': [], 'links': [], 'title': vm_dc.title(doc)}
     if doc.IsWorkshared:
         result['own'] = sorted((ws.Name for ws in
                                 FilteredWorksetCollector(doc).OfKind(WorksetKind.UserWorkset)),
@@ -59,7 +37,7 @@ def scan(doc):
         ldoc = link.GetLinkDocument()
         if ldoc is None:
             continue
-        title = ldoc.Title
+        title = vm_dc.title(ldoc)
         if title in seen:
             continue
         seen.add(title)
@@ -93,29 +71,17 @@ def present_names(info):
 def missing_items(info, items):
     """Пункты схемы, РБ которых нет в этой модели (в своей области: наша/связи)."""
     present = present_names(info)
-    return [it for it in items if it['name'] not in present[it['scope']]]
+    return [it for it in items if it['name'] not in (present['own'] | present['link'])]
 
 
 def filter_name(item, shared):
     name = PREFIX + item['name']
-    if item['scope'] == 'link' and item['name'] in shared:
-        name += LINK_SUFFIX
     for ch in BAD_CHARS:
         name = name.replace(ch, u'_')
     return name
 
 
 # ---------- применение ----------
-def _param_id_by_name(doc, name):
-    """Id параметра проекта/общего параметра по имени (для правила фильтра)."""
-    from Autodesk.Revit.DB import SharedParameterElement
-    for cls in (SharedParameterElement, ParameterElement):
-        for pe in FilteredElementCollector(doc).OfClass(cls):
-            if pe.Name == name:
-                return pe.Id
-    return None
-
-
 def _categories_with(doc, param_ids):
     """Категории, в которых все параметры из param_ids доступны для фильтра."""
     wanted = set(_id_value(p) for p in param_ids)
@@ -182,7 +148,9 @@ def _view_owner(doc, view):
 def parse_filter_name(fname, own_names):
     """Имя фильтра 3_ВСЕ_РБ_… → (имя РБ, 'own'|'link')."""
     ws = fname[len(PREFIX):]
-    if ws.endswith(LINK_SUFFIX):
+    if ws.endswith(COMMON_SUFFIX):
+        ws = ws[:-len(COMMON_SUFFIX)]
+    elif ws.endswith(LINK_SUFFIX):
         return ws[:-len(LINK_SUFFIX)], 'link'
     return ws, ('own' if ws in own_names else 'link')
 
@@ -218,16 +186,18 @@ def view_filters(doc, view, own_names):
     return result
 
 
-def _applied_filter(doc, view, fname, allow_template):
-    owner = vm_revit._owner(doc, view, vm_revit.targets(doc, view)['filters'], 'filters',
-                            allow_template)
-    return owner, _our_filters(doc, owner).get(fname)
+def _applied_filter(doc, view, fname, allow_template, confirm):
+    owner = _view_owner(doc, view)
+    fid = _our_filters(doc, owner).get(fname)
+    if fid is not None:
+        _check_owner(doc, view, owner, allow_template, confirm, {'special': set()}, set())
+    return owner, fid
 
 
-def set_enabled(doc, view, fname, visible, allow_template, label):
+def set_enabled(doc, view, fname, visible, allow_template, label, confirm=None):
     """Показать/скрыть элементы фильтра на виде (галочка «Видимость»); сам фильтр
     остаётся включённым, цвет сохраняется. False — фильтра на виде нет."""
-    owner, fid = _applied_filter(doc, view, fname, allow_template)
+    owner, fid = _applied_filter(doc, view, fname, allow_template, confirm)
     if fid is None:
         return False
 
@@ -238,9 +208,9 @@ def set_enabled(doc, view, fname, visible, allow_template, label):
     return True
 
 
-def update_one(doc, view, fname, item, allow_template, label):
+def update_one(doc, view, fname, item, allow_template, label, confirm=None):
     """Записать цвет/прозрачность item в фильтр на виде. False — фильтра на виде нет."""
-    owner, fid = _applied_filter(doc, view, fname, allow_template)
+    owner, fid = _applied_filter(doc, view, fname, allow_template, confirm)
     if fid is None:
         return False
     ogs = _overrides(item, _solid_fill(doc))
@@ -248,118 +218,205 @@ def update_one(doc, view, fname, item, allow_template, label):
     return True
 
 
-def _links_below_own(doc, owner, shared):
-    """Фильтр «…_связь» должен стоять ниже нашего фильтра того же РБ: в Revit при
-    пересечении побеждает верхний. Переставляем, сохраняя настройки фильтра."""
-    order = [doc.GetElement(fid) for fid in owner.GetOrderedFilters()]
-    pos = dict((f.Name, i) for i, f in enumerate(order) if f is not None)
-    for name in shared:
-        own_name = filter_name({'name': name, 'scope': 'own'}, shared)
-        link_name = filter_name({'name': name, 'scope': 'link'}, shared)
-        if own_name not in pos or link_name not in pos or pos[link_name] > pos[own_name]:
-            continue
-        fid = order[pos[link_name]].Id
-        ogs = owner.GetFilterOverrides(fid)
-        visible = owner.GetFilterVisibility(fid)
-        enabled = owner.GetIsFilterEnabled(fid)
-        owner.RemoveFilter(fid)
-        owner.AddFilter(fid)                       # добавляется в конец списка
-        owner.SetFilterOverrides(fid, ogs)
-        owner.SetFilterVisibility(fid, visible)
-        owner.SetIsFilterEnabled(fid, enabled)
+def _matches_workset(f, name):
+    """Reuse only an existing exact single-rule workset definition."""
+    try:
+        ef = f.GetElementFilter()
+        if not isinstance(ef, ElementParameterFilter) or ef.Inverted:
+            return False
+        rules = list(ef.GetRules())
+        if len(rules) != 1:
+            return False
+        r = rules[0]
+        return (_id_value(r.GetRuleParameter()) == int(BuiltInParameter.ELEM_PARTITION_PARAM)
+                and r.GetEvaluator().GetType().Name == 'FilterStringEquals'
+                and r.RuleString == name)
+    except Exception:
+        return False
 
 
-def apply(doc, view, colors, allow_template, label):
-    """Создать недостающие и обновить существующие фильтры схемы на виде (или шаблоне).
+def _known_rule(f, name):
+    # A same-named unrelated filter must never be removed just by its prefix.
+    def rules(ef):
+        if isinstance(ef, ElementParameterFilter) and not ef.Inverted:
+            return list(ef.GetRules())
+        if ef.GetType().Name == 'LogicalAndFilter':
+            return [r for part in ef.GetFilters() for r in rules(part)]
+        raise ValueError()
+    try:
+        parts = rules(f.GetElementFilter())
+        if len(parts) == 2:
+            parts = [r for r in parts if r.GetType().Name not in
+                     ('HasValueFilterRule', 'FilterHasValueRule')]
+        if len(parts) != 1:
+            return False
+        r = parts[0]
+        if _id_value(r.GetRuleParameter()) != int(BuiltInParameter.ELEM_PARTITION_PARAM):
+            return False
+        return (r.GetEvaluator().GetType().Name == 'FilterStringEquals' and
+                filter_name({'name': r.RuleString}, None) == filter_name({'name': name}, None))
+    except Exception:
+        return False
 
-    Фильтры 3_ВСЕ_РБ_, которых нет в схеме, не трогаются (снимает их только «Снять»).
-    Возвращает (число фильтров схемы на виде, пропущено пунктов — РБ нет в модели)."""
-    owner = vm_revit._owner(doc, view, vm_revit.targets(doc, view)['filters'], 'filters',
-                            allow_template)
-    info = scan(doc)
-    shared = shared_names(info)
-    present = present_names(info)
 
-    # РБ схемы, которых в этой модели нет (например, схема из другого проекта), пропускаем.
-    # Два пункта, дающие одно имя фильтра (2_ОКК «наш» без РБ у нас и 2_ОКК «в связях»),
-    # раньше создавали фильтр дважды — Revit отказывал, и не применялось ничего.
-    items, names, skipped = [], set(), 0
-    for it in colors['items']:
-        if not it['enabled']:
+def _definition_names(name):
+    base = filter_name({'name': name}, None)
+    return (base, base + LINK_SUFFIX, base + COMMON_SUFFIX)
+
+
+def _template_count(doc, owner):
+    return sum(1 for v in FilteredElementCollector(doc).OfClass(View)
+               if not v.IsTemplate and v.ViewTemplateId == owner.Id)
+
+
+def _check_owner(doc, view, owner, allow, confirm, plan, removed):
+    if owner.Id == view.Id:
+        return
+    count = _template_count(doc, owner)
+    try:
+        vm_scheme.guard_template(plan, count, removed)
+    except ValueError as exc:
+        raise ViewManagerError(u'«{0}». {1}'.format(owner.Name, unicode(exc)))
+    vm_revit._owner(doc, view, vm_revit.targets(doc, view)['filters'], 'filters', allow)
+    if count > 1 and (not confirm or not confirm(owner.Name, count)):
+        raise ViewManagerError(u'Изменение общего шаблона отменено.')
+
+
+def _apply_changes(uidoc, label, action, build, replace_layer):
+    """Rollback filter edits as well if graphics installation fails."""
+    doc = uidoc.Document
+    group = TransactionGroup(doc, vm_revit.TX_PREFIX + label) if action else None
+    previous = vm_dc.current() if replace_layer else None
+    changed = False
+    try:
+        if group:
+            group.Start()
+            vm_revit._run(doc, label, action)
+        if replace_layer:
+            # Previously hidden worksets become visible only after filter removal.
+            scene = build() if build is not None else None
+            if scene is None:
+                vm_dc.remove(uidoc)
+            else:
+                vm_dc.show(uidoc, scene)
+            changed = True
+        if group and group.Assimilate() != TransactionStatus.Committed:
+            raise ViewManagerError(u'Не удалось применить схему цветов.')
+    except Exception:
+        if group and group.GetStatus() == TransactionStatus.Started:
+            group.RollBack()
+        if changed:
+            vm_dc.restore(uidoc, previous)
+        raise
+    finally:
+        if group:
+            group.Dispose()
+
+
+def _scene(view, colors, plan, allow_empty=False):
+    scene = vm_dc.prepare(view, vm_scheme.styles(colors, plan['special']),
+                          colors.get('auto', True), allow_empty=allow_empty)
+    scene.vm_colors = deepcopy(colors)
+    return scene
+
+
+def preview(uidoc, colors, plan):
+    """Update just the session layer. Never edit view or template filters here."""
+    if plan['paint']:
+        vm_dc.show(uidoc, _scene(uidoc.ActiveView, colors, plan, allow_empty=True))
+    elif vm_dc.active(uidoc.ActiveView):
+        vm_dc.remove(uidoc)
+
+
+def apply(uidoc, colors, allow_template, label, confirm=None, show_overlay=True):
+    doc, view = uidoc.Document, uidoc.ActiveView
+    if colors.get('legacy'):
+        raise ViewManagerError(u'В старой схеме разные цвета одинаковых РБ. Проверьте и сохраните настройки цветов.')
+    plan = vm_scheme.route(scan(doc), colors)
+    if not show_overlay:
+        # Keep the existing filters behind the paused overlay intact.
+        plan['managed'].difference_update(plan['special'])
+        plan['special'].clear()
+        plan['paint'].clear()
+        if not plan['managed']:
+            return None, plan['skipped'], 0
+    owner = _view_owner(doc, view)
+    ours = _our_filters(doc, owner)
+    if owner.Id != view.Id and plan['special']:
+        conflicts = set(name for name in plan['special']
+                        if any(fname in ours for fname in _definition_names(name)))
+        if conflicts and vm_scheme.preview_only(plan, _template_count(doc, owner), conflicts, allow_template):
+            preview(uidoc, colors, plan)
+            return None, plan['skipped'], 0
+    by_name = {}
+    if plan['native']:
+        by_name = dict((f.Name, f) for f in FilteredElementCollector(doc).OfClass(ParameterFilterElement))
+    chosen, remove = {}, {}
+    for name in sorted(plan['managed']):
+        variants = _definition_names(name)
+        for fname in variants:
+            if fname in ours:
+                if not _known_rule(doc.GetElement(ours[fname]), name):
+                    raise ViewManagerError(u'Проверьте правила фильтра «{0}». Он не изменён.'.format(fname))
+                remove[fname] = name
+        if name not in plan['native']:
             continue
-        if it['name'] not in present[it['scope']]:
-            skipped += 1
-            continue
-        fname = filter_name(it, shared)
-        if fname in names:
-            continue
-        names.add(fname)
-        items.append(it)
+        fname = variants[0]
+        if fname in by_name and not _matches_workset(by_name[fname], name):
+            fname = variants[2]
+        if fname in chosen or (fname in by_name and not _matches_workset(by_name[fname], name)):
+            raise ViewManagerError(u'Конфликт определения фильтра «{0}». Применение отменено.'.format(fname))
+        chosen[fname] = plan['native'][name]
+    for fname in chosen:
+        remove.pop(fname, None)
+    if remove or chosen:
+        _check_owner(doc, view, owner, allow_template, confirm, plan, set(remove.values()))
+    if plan['paint']:
+        vm_dc.check(view)
+
+    def build():
+        return _scene(view, colors, plan)
+
     ws_param = ElementId(BuiltInParameter.ELEM_PARTITION_PARAM)
-    need_split = any(it['name'] in shared and it['scope'] == 'own' for it in items)
-    split_param = None
-    if need_split:
-        split_param = _param_id_by_name(doc, colors['param'])
-        if split_param is None:
-            raise ViewManagerError(
-                u'Рабочие наборы {0} есть и у нас, и в связях, а параметра «{1}», которым их '
-                u'различать, в модели нет. Укажите параметр в настройке цветов.'.format(
-                    u', '.join(sorted(n for n in shared if any(i['name'] == n for i in items))),
-                    colors['param']))
-
-    cats_ws = _categories_with(doc, [ws_param])
-    cats_split = _categories_with(doc, [ws_param, split_param]) if need_split else None
-    if cats_ws.Count == 0:
-        raise ViewManagerError(u'Revit не даёт фильтровать по рабочему набору.')
-    solid_id = _solid_fill(doc)
-    by_name = dict((f.Name, f) for f in FilteredElementCollector(doc).OfClass(ParameterFilterElement))
+    cats = None
+    if any(n not in by_name for n in chosen):
+        cats = _categories_with(doc, [ws_param])
+        if cats.Count == 0:
+            raise ViewManagerError(u'Revit не даёт фильтровать по рабочему набору.')
+    solid_id = _solid_fill(doc) if chosen else None
 
     def action():
-        wanted = set()
-        for it in items:
-            name = filter_name(it, shared)
-            wanted.add(name)
-            rules = List[FilterRule]()
-            rules.Add(_equals_rule(ws_param, it['name']))
-            cats = cats_ws
-            if it['name'] in shared and it['scope'] == 'own':
-                # наш: «РБ = имя» и «параметр заполнен». Для связи условия по параметру нет:
-                # у смежников параметра может не быть совсем, а «пуст» на таких не срабатывает.
-                # Наш фильтр стоит выше фильтра связи — он и побеждает на наших элементах.
-                cats = cats_split
-                rules.Add(ParameterFilterRuleFactory.CreateHasValueParameterRule(split_param))
-            element_filter = ElementParameterFilter(rules)
-            pfe = by_name.get(name)
-            if pfe is None:
-                pfe = ParameterFilterElement.Create(doc, name, cats, element_filter)
-                by_name[name] = pfe
-            else:
-                pfe.SetCategories(cats)
-                pfe.SetElementFilter(element_filter)
-            if not owner.IsFilterApplied(pfe.Id):
-                owner.AddFilter(pfe.Id)
-            owner.SetFilterOverrides(pfe.Id, _overrides(it, solid_id))
-            owner.SetFilterVisibility(pfe.Id, True)
-        _links_below_own(doc, owner, shared)
-        result.append(len(wanted))
+        for fname in remove:
+            owner.RemoveFilter(ours[fname])
+        for fname, item in sorted(chosen.items()):
+            f = by_name.get(fname)
+            if f is None:
+                rules = List[FilterRule]()
+                rules.Add(_equals_rule(ws_param, item['name']))
+                f = ParameterFilterElement.Create(doc, fname, cats, ElementParameterFilter(rules))
+            if not owner.IsFilterApplied(f.Id):
+                owner.AddFilter(f.Id)
+            owner.SetFilterOverrides(f.Id, _overrides(item, solid_id))
+            owner.SetFilterVisibility(f.Id, True)
+            owner.SetIsFilterEnabled(f.Id, True)
 
-    if not items:
-        return 0, skipped
-    result = []
-    vm_revit._run(doc, label, action)
-    return (result[0] if result else 0), skipped
+    if plan['managed']:
+        _apply_changes(uidoc, label, action if remove or chosen else None,
+                       build if plan['paint'] else None, bool(plan['paint']) or vm_dc.active(view))
+    return len(chosen), plan['skipped'], len(remove)
 
 
-def clear(doc, view, allow_template, label):
-    """Убрать с вида/шаблона все фильтры 3_ВСЕ_РБ_. Возвращает число снятых."""
-    owner = vm_revit._owner(doc, view, vm_revit.targets(doc, view)['filters'], 'filters',
-                            allow_template)
+def clear(uidoc, allow_template, label, confirm=None):
+    doc, view = uidoc.Document, uidoc.ActiveView
+    owner = _view_owner(doc, view)
     ours = _our_filters(doc, owner)
-    if not ours:
-        return 0
+    ours = dict((fname, fid) for fname, fid in ours.items()
+                if _known_rule(doc.GetElement(fid), parse_filter_name(fname, set())[0]))
+    if ours:
+        _check_owner(doc, view, owner, allow_template, confirm, {'special': set()}, set())
 
     def action():
         for fid in ours.values():
             owner.RemoveFilter(fid)
-    vm_revit._run(doc, label, action)
+    _apply_changes(uidoc, label, action if ours else None, None, vm_dc.active(view))
     return len(ours)

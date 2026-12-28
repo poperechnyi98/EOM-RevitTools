@@ -15,6 +15,7 @@ import copy
 import fnmatch
 import io
 import json
+from eomtools import vm_scheme
 import os
 
 FILE_NAME = 'EOMViewManager_profile.json'
@@ -29,7 +30,7 @@ def new_section(name, worksets=None, patterns=None, rest=False):
 
 
 def default_sections():
-    """Подгруппы списка рабочих наборов по умолчанию (как было раньше — по префиксу)."""
+    """Группы списка рабочих наборов по умолчанию (как было раньше — по префиксу)."""
     return [new_section(u'0 — Связи', patterns=[u'0_*']),
             new_section(u'1 — Второстепенные', patterns=[u'1_*']),
             new_section(u'2 — ЭОМ', patterns=[u'2_*']),
@@ -37,46 +38,18 @@ def default_sections():
 
 
 def default():
-    return {'version': VERSION, 'allow_template': False, 'groups': [],
-            # подгруппы списка РБ на панели:
-            # {'name', 'worksets': [имена, перетащенные вручную], 'patterns': [маски вида 0_*],
-            #  'hidden': скрыта с панели, 'rest': собирает всё, что никуда не попало}
-            'sections': default_sections(),
-            # свёрнутые на панели подгруппы (по названию)
+    return {'version': VERSION, 'allow_template': False,
+            # Один список для кнопок и разделов. Явное назначение важнее маски.
+            'groups': default_sections(),
             'collapsed': [],
             'categories': {'model': [], 'annotation': []},
             # как сокращать имена рабочих наборов на плитках (только показ)
             'workset_names': {'rules': []},
             # вкладка «Цвета»: окраска по рабочим наборам (в т.ч. внутри связей).
             # items: {'name', 'scope': 'own'|'link', 'enabled', 'color': [r,g,b], 'transparency'}
-            # param — параметр, которым различаются одинаковые РБ у нас и в связях
-            'colors': {'param': u'SMNX_Фильтр', 'items': []},
+            'colors': dict(items=[], rows={}, split=False, auto=True, legacy=[]),
             # вкладка «Шаблоны вида»: папка с файлами шаблонов
             'templates_folder': u''}
-
-
-def _color(value):
-    try:
-        r, g, b = [max(0, min(255, int(x))) for x in value]
-        return [r, g, b]
-    except Exception:
-        return [128, 128, 128]
-
-
-def _color_items(values):
-    out, seen = [], set()
-    for it in values or []:
-        if not isinstance(it, dict) or not it.get('name'):
-            continue
-        scope = it.get('scope') if it.get('scope') in ('own', 'link') else 'link'
-        key = (scope, unicode(it['name']))
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append({'name': key[1], 'scope': scope, 'enabled': bool(it.get('enabled', True)),
-                    'color': _color(it.get('color')),
-                    'transparency': max(0, min(100, int(it.get('transparency') or 0)))})
-    return out
 
 
 def _rules(values):
@@ -109,23 +82,22 @@ def normalize(data):
         raise ValueError(u'Файл не похож на профиль View Manager.')
     result = default()
     result['allow_template'] = bool(data.get('allow_template', False))
-    for g in data.get('groups') or []:
-        if isinstance(g, dict) and g.get('name'):
-            result['groups'].append({'name': unicode(g['name']),
-                                     'worksets': _names(g.get('worksets'))})
-    sections = data.get('sections')
-    if isinstance(sections, list):
-        result['sections'] = []
-        for s in sections:
-            if isinstance(s, dict) and s.get('name'):
-                patterns = _names(s.get('patterns'))
-                if 'rest' in s:
-                    rest = bool(s.get('rest'))
-                else:   # профиль прошлой версии: подгруппа без правил собирала остальное
-                    rest = not patterns and 'worksets' not in s
-                section = new_section(unicode(s['name']), _names(s.get('worksets')), patterns, rest)
-                section['hidden'] = bool(s.get('hidden', False))
-                result['sections'].append(section)
+    # В старых профилях кнопки и разделы были независимы. Если кнопки
+    # не настроены, переносим прежнюю раскладку, включая маски и скрытие.
+    groups = data.get('groups')
+    legacy = not groups and isinstance(data.get('sections'), list)
+    if legacy:
+        groups = data['sections']
+    if isinstance(groups, list):
+        result['groups'] = []
+        for g in groups:
+            if not isinstance(g, dict) or not g.get('name'):
+                continue
+            patterns = _names(g.get('patterns'))
+            rest = bool(g.get('rest', legacy and not patterns and 'worksets' not in g))
+            group = new_section(unicode(g['name']), _names(g.get('worksets')), patterns, rest)
+            group['hidden'] = bool(g.get('hidden', False))
+            result['groups'].append(group)
     result['collapsed'] = _names(data.get('collapsed'))
     cats = data.get('categories') or {}
     if isinstance(cats, dict):
@@ -136,9 +108,8 @@ def normalize(data):
         result['workset_names'] = {'rules': _rules(naming.get('rules'))}
     colors = data.get('colors')
     if isinstance(colors, dict):
-        result['colors'] = {'param': unicode(colors.get('param') or u'SMNX_Фильтр'),
-                            'items': _color_items(colors.get('items'))}
-    result['templates_folder'] = unicode(data.get('templates_folder') or u'')
+        result['colors'] = vm_scheme.normalize(colors)
+    result['templates_folder'] = unicode(data.get('templates_folder') or u'').strip()
     return result
 
 
@@ -169,12 +140,12 @@ def _pattern_score(pattern, name):
 
 
 def auto_section(name, sections):
-    """Подгруппа для РБ, который никуда не перетащен вручную: по маске (побеждает самая
-    точная — длинная, при равенстве — выше по списку), иначе подгруппа «всё остальное»,
+    """Группа для РБ, который никуда не перетащен вручную: по маске (побеждает самая
+    точная — длинная, при равенстве — выше по списку), иначе группа «всё остальное»,
     иначе None (показывается как «Прочие»)."""
     best, best_score = None, -1
     for i, s in enumerate(sections):
-        for pat in s['patterns']:
+        for pat in s.get('patterns', []):
             score = _pattern_score(pat, name)
             if score is not None and score > best_score:
                 best, best_score = i, score
@@ -187,10 +158,10 @@ def auto_section(name, sections):
 
 
 def section_members(names, sections):
-    """{индекс подгруппы или None: [(имя, 'manual'|'auto')]} в порядке names.
+    """{индекс группы или None: [(имя, 'manual'|'auto')]} в порядке names.
 
-    Перетащенный вручную РБ может быть в нескольких подгруппах сразу и тогда не попадает
-    ни в одну подгруппу автоматически."""
+    Перетащенный вручную РБ может быть в нескольких группах сразу и тогда не попадает
+    ни в одну группу автоматически."""
     manual = [set(s['worksets']) for s in sections]
     members = {}
     for name in names:
@@ -204,7 +175,7 @@ def section_members(names, sections):
 
 
 def split_sections(names, sections):
-    """[(индекс подгруппы или None, [имена])] в порядке подгрупп; пустые пропускаются."""
+    """[(индекс группы или None, [имена])] в порядке групп; пустые пропускаются."""
     members = section_members(names, sections)
     order = [i for i in range(len(sections)) if i in members]
     if None in members:
@@ -232,5 +203,12 @@ def load():
         return default()
 
 
-def save(data):
-    write_file(path(), data)
+def save(data, preserve_folder=False):
+    # Другой экземпляр Revit мог изменить папку после открытия этой панели.
+    # Не подменяем путь в уже показанном списке файлов при обычной записи.
+    target = path()
+    if preserve_folder and os.path.isfile(target):
+        folder = read_file(target)['templates_folder']
+        if folder:
+            data = dict(data, templates_folder=folder)
+    write_file(target, data)

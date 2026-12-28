@@ -23,11 +23,10 @@
     <StackPanel DockPanel.Dock="Top" Margin="16,14,16,0">
       <TextBlock Text="Рабочие наборы" Style="{StaticResource H1}"/>
       <TextBlock Style="{StaticResource Hint}" Margin="0,2,0,0"
-                 Text="Группы — кнопки быстрого включения наверху панели. Подгруппы — разделы, на которые делится список РБ. Наименование — как сокращать имена на плитках."/>
+                 Text="Каждая группа задаёт раздел списка и кнопки On и Off. Наборы без группы попадают в «Прочие»."/>
     </StackPanel>
     <TabControl x:Name="tabs" Margin="16,8,16,12">
       <TabItem x:Name="groups_tab" Header="Группы"/>
-      <TabItem x:Name="sections_tab" Header="Подгруппы"/>
       <TabItem Header="Наименование РБ">
         <Grid>
           <Grid.ColumnDefinitions>

@@ -83,7 +83,7 @@
           <StackPanel x:Name="content_panel" Margin="0,0,2,0">
             <DockPanel Margin="0,0,0,2">
               <Button x:Name="groups_button" DockPanel.Dock="Right" Padding="6,2"
-                      ToolTip="Настройка: группы, подгруппы и наименование рабочих наборов">
+                      ToolTip="Настроить группы и наименование рабочих наборов">
                 <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE713;" FontSize="14"/>
               </Button>
               <TextBlock Text="Группы" FontWeight="Bold" VerticalAlignment="Center"/>
@@ -204,9 +204,9 @@
       </CheckBox>
       <WrapPanel>
         <Button x:Name="save_button" Content="Сохранить профиль" Margin="0,0,4,4"
-                ToolTip="Сохранить группы и быстрые категории в файл"/>
+                ToolTip="Сохранить настройки и путь к папке шаблонов в файл"/>
         <Button x:Name="load_button" Content="Загрузить профиль" Margin="0,0,0,4"
-                ToolTip="Загрузить группы и быстрые категории из файла"/>
+                ToolTip="Загрузить настройки из файла. Если папка шаблонов не указана, сохранится текущая."/>
       </WrapPanel>
       <TextBlock x:Name="status_label" TextWrapping="Wrap" FontSize="11" Foreground="#37474F"
                  Margin="0,2,0,0" LineHeight="15"/>

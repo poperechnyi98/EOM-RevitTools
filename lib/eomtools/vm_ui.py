@@ -38,7 +38,7 @@ from System.Windows.Media import Brushes, Color, SolidColorBrush, VisualTreeHelp
 from Microsoft.Win32 import OpenFileDialog, SaveFileDialog
 from Autodesk.Revit.UI import ExternalEventRequest
 
-from eomtools import vm_colors, vm_profile, vm_revit, vm_templates
+from eomtools import vm_colors, vm_profile, vm_revit, vm_templates, vm_dc, vm_scheme
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -224,6 +224,7 @@ class Controller(object):
         self.dirty = True
         self.busy = False
         self.detached = False
+        self.model_open = {}
         self.build_legend()
         self.allow_template_box.IsChecked = self.profile['allow_template']
         self.content_panel.SizeChanged += self.on_ws_resize
@@ -252,6 +253,10 @@ class Controller(object):
         self.tpl_import_button.Click += self.on_tpl_import
         self.tpl_open_button.Click += self.on_tpl_open
         self.tpl_rescan_button.Click += self.on_tpl_rescan
+        self.paused_views = set()
+        self.overlay_key = None
+        self.overlay = None
+        self.applied_colors = None
         self.color_info = None
         self.colors_applied = None
         self.allow_template_box.Click += self.on_allow_template
@@ -263,6 +268,7 @@ class Controller(object):
     # ---------- жизненный цикл ----------
     def detach(self):
         self.detached = True
+        vm_dc.remove()
 
     def on_visible(self, sender, args):
         self.dirty = True
@@ -281,12 +287,23 @@ class Controller(object):
     def refresh(self, uiapp):
         self.dirty = False
         uidoc = uiapp.ActiveUIDocument
+        self.overlay = None
+        self.applied_colors = None
+        self.overlay_key = None
+        self.color_info, self.colors_applied = None, None
+        if uidoc is not None and vm_dc.active(uidoc.ActiveView):
+            current = vm_dc.current()
+            self.overlay = current.error or current.label
+            if not current.error:
+                self.applied_colors = getattr(current, 'vm_colors', None)
         if uidoc is None:
             self.snap, self.doc, self.view_id = None, None, None
         else:
             view = uidoc.ActiveView
             self.doc = uidoc.Document
             self.view_id = view.Id if view is not None else None
+            if view is not None:
+                self.overlay_key = (self.doc.GetHashCode(), view.UniqueId)
             self.snap = vm_revit.snapshot(self.doc, view, self.profile)
             self.color_info, self.colors_applied = None, None
             self.templates, self.view_template_id = [], None
@@ -341,30 +358,63 @@ class Controller(object):
                 self.status(u'Вид изменился. Повторите действие на нужном виде.')
                 return
             allow = self.profile['allow_template']
+            if kind == 'colors_setup':
+                self.edit_colors()
+                return
+            if kind == 'color_pick':
+                row = p['row']
+                rgb = pick_color(row['color'] or [200, 200, 200])
+                if rgb is None:
+                    return
+                if row.get('model'):
+                    self.edit_overlay(uidoc, row, 'rgb', rgb)
+                    return
+                p = dict(row=row, rgb=rgb)
+                kind = 'colors_update'
+            if kind == 'cell_edit':
+                self.edit_overlay(uidoc, p['row'], p['action'], p.get('value'))
+                return
             if kind == 'colors_apply':
-                applied, skipped = vm_colors.apply(doc, uidoc.ActiveView, self.profile['colors'],
-                                                   allow, u'цвета по рабочим наборам')
+                applied, skipped, removed = vm_colors.apply(
+                    uidoc, self.profile['colors'], allow, u'цвета по рабочим наборам',
+                    self.confirm_filter_template, show_overlay=self.overlay_key not in self.paused_views)
                 self.refresh(uiapp)
+                if applied is None:
+                    msg = (u'Подсветка только на этом виде. ' if self.overlay else u'Подсветка отключена. ')
+                    self.status(msg + u'Фильтры шаблона не изменены.')
+                    return
                 msg = u'Цвета применены: фильтров схемы на виде {0}.'.format(applied)
+                if removed:
+                    msg += u' Снято фильтров: {0}.'.format(removed)
+                if self.overlay:
+                    msg += u' ' + self.overlay
                 if skipped:
                     msg += u' Пропущено РБ, которых нет в модели: {0}.'.format(skipped)
                 self.status(msg)
                 return
             if kind in ('colors_toggle', 'colors_update'):
-                item = self.profile['colors']['items'][p['index']]
+                row = p['row']
                 if kind == 'colors_toggle':
                     done = vm_colors.set_enabled(
-                        doc, uidoc.ActiveView, p['fname'], p['on'], allow,
-                        u'{0} — {1}'.format(item['name'], u'On' if p['on'] else u'Off'))
+                        doc, uidoc.ActiveView, row['filter'], p['on'], allow,
+                        u'{0} — {1}'.format(row['name'], u'On' if p['on'] else u'Off'),
+                        self.confirm_filter_template)
                 else:
-                    done = vm_colors.update_one(doc, uidoc.ActiveView, p['fname'], item, allow,
-                                                u'цвет {0}'.format(item['name']))
+                    item = dict(row, color=p.get('rgb', row['color'] or [128,128,128]),
+                                transparency=p.get('alpha', row['transparency']))
+                    done = vm_colors.update_one(doc, uidoc.ActiveView, row['filter'], item, allow,
+                                                u'цвет {0}'.format(item['name']),
+                                                self.confirm_filter_template)
+                    self.ensure_item(item)
+                    if not self.save_profile():
+                        self.refresh(uiapp)
+                        return
                 self.refresh(uiapp)
                 if not done:
                     self.status(u'Фильтра «{0}» на виде ещё нет — изменение сохранено в схеме, '
-                                u'на вид попадёт по «Применить».'.format(item['name']))
+                                u'на вид попадёт по «Применить».'.format(row['name']))
                 else:
-                    self.status(u'Готово: {0}.'.format(item['name']))
+                    self.status(u'Готово: {0}.'.format(row['name']))
                 return
             if kind == 'tpl_export':
                 saved = vm_templates.export(uiapp, doc, p['ids'], self.profile['templates_folder'])
@@ -380,10 +430,10 @@ class Controller(object):
                     u'{0} ({1})'.format(n, how) for n, how in report))
                 return
             if kind == 'colors_clear':
-                removed = vm_colors.clear(doc, uidoc.ActiveView, allow, u'снять цвета по РБ')
+                removed = vm_colors.clear(uidoc, allow, u'снять цвета по РБ',
+                                          self.confirm_filter_template)
                 self.refresh(uiapp)
-                self.status(u'Снято фильтров: {0}.'.format(removed) if removed
-                            else u'Фильтров 3_ВСЕ_РБ_ на виде нет.')
+                self.status(u'Подсветка отключена. Снято фильтров: {0}.'.format(removed))
                 return
             if kind == 'worksets':
                 changed, missing = vm_revit.set_worksets(
@@ -442,7 +492,8 @@ class Controller(object):
         self.cat_all_on_button.IsEnabled = any_cat
         self.cat_all_off_button.IsEnabled = any_cat
         colors_ok = self.can_edit('filters')
-        self.colors_apply_button.IsEnabled = colors_ok
+        self.colors_apply_button.IsEnabled = bool(colors_ok or
+            (self.snap and self.snap['supported'] and not self.busy and self.profile['colors']['split']))
         self.colors_clear_button.IsEnabled = colors_ok
         self.colors_take_button.IsEnabled = not self.busy
         for ctl in (self.groups_button, self.cat_setup_button, self.colors_setup_button,
@@ -551,7 +602,7 @@ class Controller(object):
 
     def on_ws_resize(self, sender, args):
         self._resize('ws', sender.ActualWidth)
-        self._resize('wsx', sender.ActualWidth - 22)   # подгруппы — внутри Expander
+        self._resize('wsx', sender.ActualWidth - 22)   # группы — внутри Expander
 
     def on_cat_resize(self, sender, args):
         self._resize('cat', sender.ActualWidth - 22)   # отступ содержимого Expander
@@ -601,37 +652,72 @@ class Controller(object):
     def render_groups(self):
         panel = self.groups_panel
         panel.Children.Clear()
-        groups = self.profile['groups']
-        if not groups:
-            panel.ItemWidth = float('nan')
-            panel.Children.Add(_text(u'Групп пока нет — нажмите ⚙ справа.', gray=True))
-            return
         self.new_wrap('ws', panel)
         vis = self.visibility()
-        for index, group in enumerate(groups):
-            # None — вид не поддерживается (лист и т.п.): видимость неизвестна
-            states = [vis[n] for n in group['worksets'] if vis.get(n) is not None]
+        for group, hidden, names in self.ws_sections():
+            if hidden:
+                continue
+            states = [vis[n] for n in names if vis.get(n) is not None]
+            count = sum(1 for visible in states if visible)
             if not states:
                 state = 'none'
-            elif all(states):
+            elif count == len(states):
                 state = 'on'
-            elif not any(states):
-                state = 'off'
             else:
-                state = 'part'
-            lines = [(n if n in vis else n + u'  — нет в модели') for n in group['worksets']]
-            tip = u'\n'.join(lines) if lines else u'В группе нет рабочих наборов.'
-            text = u'{0}  ({1})'.format(group['name'], len(group['worksets']))
-            panel.Children.Add(self.tile(text, state, tip, (index, state), self.on_group_tile))
+                state = 'part' if count else 'off'
+            title = group['name'] if group else OTHER_SECTION
+            panel.Children.Add(self.group_tile(title, names, state, count))
+
+    def group_tile(self, title, names, state, count):
+        """Общий заголовок показывает состояние, каждая половина задаёт явное действие."""
+        bg, fg, edge = COLORS[state]
+        tile = Border()
+        tile.Margin = Thickness(2)
+        tile.CornerRadius = CornerRadius(4)
+        tile.BorderThickness = Thickness(1)
+        tile.Background = bg
+        tile.BorderBrush = edge
+        tip = u'{0}\n{1}'.format(title, u'\n'.join(names))
+        tile.ToolTip = tip
+        panel = StackPanel()
+        header = DockPanel()
+        header.Margin = Thickness(6, 3, 6, 2)
+        number = _text(u'{0}/{1}'.format(count, len(names)) if state != 'none' else u'—')
+        number.FontSize = 11
+        number.Foreground = fg
+        number.Margin = Thickness(4, 0, 0, 0)
+        DockPanel.SetDock(number, Dock.Right)
+        header.Children.Add(number)
+        label = _text(title)
+        label.Foreground = fg
+        label.FontWeight = FontWeights.SemiBold
+        label.FontSize = 12
+        header.Children.Add(label)
+        panel.Children.Add(header)
+        actions = Grid()
+        for i, (caption, show) in enumerate(((u'On', True), (u'Off', False))):
+            actions.ColumnDefinitions.Add(ColumnDefinition())
+            action = u'Показать' if show else u'Скрыть'
+            button = self.tile(caption, 'on' if show else 'off',
+                               u'{0} все РБ группы «{1}»\n{2}'.format(action, title, u'\n'.join(names)),
+                               None, self._section_handler(title, names, show))
+            button.HorizontalContentAlignment = HorizontalAlignment.Center
+            button.Padding = Thickness(2, 2, 2, 2)
+            button.Margin = Thickness(2, 1, 1, 2) if show else Thickness(1, 1, 2, 2)
+            button.IsEnabled = state != 'none'
+            Grid.SetColumn(button, i)
+            actions.Children.Add(button)
+        panel.Children.Add(actions)
+        tile.Child = panel
+        return tile
 
     def ws_sections(self):
-        """[(подгруппа или None, скрыта ли, [имена РБ])] по настройке «Подгруппы»."""
-        sections = self.profile['sections']
-        names = [w['name'] for w in self.snap['worksets']] if self.snap else []
+        """Состав кнопок и разделов вычисляется по одним и тем же правилам."""
+        groups = self.profile['groups']
         out = []
-        for index, part in vm_profile.split_sections(names, sections):
-            section = sections[index] if index is not None else None
-            out.append((section, bool(section and section['hidden']), part))
+        for index, part in vm_profile.split_sections(self.all_names(), groups):
+            group = groups[index] if index is not None else None
+            out.append((group, bool(group and group.get('hidden')), part))
         return out
 
     def render_worksets(self):
@@ -658,7 +744,7 @@ class Controller(object):
             else:
                 count = unicode(len(items))
             wrap = self.new_wrap('wsx')
-            panel.Children.Add(self.section_expander(title, count, names, wrap, bool(query)))
+            panel.Children.Add(self.section_expander(title, count, wrap, bool(query)))
             for item in items:
                 if item['visible'] is None:
                     state = 'none'
@@ -671,33 +757,18 @@ class Controller(object):
                 wrap.Children.Add(self.tile(short, state, tip,
                                             (item['name'], item['visible']), self.on_workset_tile))
         if hidden:
-            self.hidden_sections_label.Text = (u'Скрытые подгруппы: {0}. Показать — ⚙ → «Подгруппы».'
+            self.hidden_sections_label.Text = (u'Скрытые группы: {0}. Показать — ⚙ → «Группы».'
                                                .format(u', '.join(hidden)))
 
-    def section_expander(self, title, count, names, wrap, searching):
-        """Подгруппа РБ на панели: сворачивается стрелкой (как разделы «Категорий»),
-        в заголовке — On/Off для всех её РБ. Свёрнутость запоминается в профиле."""
+    def section_expander(self, title, count, wrap, searching):
+        """Переключатели группы находятся в верхней карточке."""
         exp = Expander()
         exp.Margin = Thickness(0, 2, 0, 4)
         collapsed = title in self.profile['collapsed']
         exp.IsExpanded = searching or not collapsed   # при поиске показываем найденное
-        head = StackPanel()
-        head.Orientation = Orientation.Horizontal
         label = _text(u'{0}   {1}'.format(title, count))
         label.FontWeight = FontWeights.Bold
-        label.Margin = Thickness(0, 0, 10, 0)
-        head.Children.Add(label)
-        for caption, show in ((u'On', True), (u'Off', False)):
-            b = Button()
-            b.Content = caption
-            b.Padding = Thickness(7, 0, 7, 0)
-            b.FontSize = 11
-            b.Margin = Thickness(0, 0, 3, 0)
-            b.ToolTip = u'{0} все РБ подгруппы «{1}»'.format(
-                u'Показать' if show else u'Скрыть', title)
-            b.Click += self._section_handler(title, names, show)
-            head.Children.Add(b)
-        exp.Header = head
+        exp.Header = label
         wrap.Margin = Thickness(0, 2, 0, 0)
         exp.Content = wrap
         exp.Expanded += self._collapse_handler(title, False)
@@ -706,7 +777,7 @@ class Controller(object):
 
     def _section_handler(self, title, names, show):
         def handler(sender, args):
-            args.Handled = True   # не сворачивать подгруппу
+            args.Handled = True
             self.set_worksets(names, show, u'{0} — {1}'.format(title, u'On' if show else u'Off'))
         return handler
 
@@ -728,12 +799,12 @@ class Controller(object):
         return [w['name'] for w in self.snap['worksets']] if self.snap else []
 
     def shown_names(self):
-        """РБ видимых подгрупп — на них действуют All On / All Off."""
-        out = []
+        """РБ видимых групп — на них действуют All On / All Off."""
+        shown = set()
         for _, is_hidden, names in self.ws_sections():
             if not is_hidden:
-                out.extend(names)
-        return out
+                shown.update(names)
+        return [name for name in self.all_names() if name in shown]
 
     def set_worksets(self, names, show, label):
         self.request('worksets', names=list(names), show=show, label=label)
@@ -743,16 +814,6 @@ class Controller(object):
 
     def on_all_off(self, sender, args):
         self.set_worksets(self.shown_names(), False, u'все рабочие наборы — Off')
-
-    def on_group_tile(self, sender, args):
-        index, state = sender.Tag
-        group = self.profile['groups'][index]
-        if state == 'none':
-            self.status(u'Рабочих наборов группы «{0}» нет в этой модели.'.format(group['name']))
-            return
-        show = state != 'on'   # частично или выключено -> включить; включено -> выключить
-        self.set_worksets(group['worksets'], show,
-                          u'{0} — {1}'.format(group['name'], u'On' if show else u'Off'))
 
     def on_workset_tile(self, sender, args):
         name, visible = sender.Tag
@@ -765,13 +826,14 @@ class Controller(object):
 
     def on_edit_groups(self, sender, args):
         editor = GroupEditor(self.all_names(), self.profile['groups'],
-                             self.profile['workset_names'], self.profile['sections'],
+                             self.profile['workset_names'],
                              self.uiapp.MainWindowHandle)
         result = editor.show()
         if result is None:
             return
-        self.profile['groups'], self.profile['workset_names'], self.profile['sections'] = result
-        self.save_profile()
+        self.profile['groups'], self.profile['workset_names'] = result
+        if not self.save_profile():
+            return
         self.render_ws_area()
         self.update_enabled()
         self.status(u'Настройки рабочих наборов сохранены.')
@@ -852,7 +914,8 @@ class Controller(object):
         if result is None:
             return
         self.profile['categories'] = result
-        self.save_profile()
+        if not self.save_profile():
+            return
         self.status(u'Быстрые категории сохранены.')
         self.request('refresh')
 
@@ -864,18 +927,22 @@ class Controller(object):
         shared = vm_colors.shared_names(info) if info else set()
         present = vm_colors.present_names(info) if info else None
         rows, seen = [], set()
+        special = (vm_scheme.route(info, self.profile['colors'])['special'] if info else set())
         for f in (self.colors_applied or []):
+            if f['name'] in special:
+                continue
             rows.append(dict(f, on_view=True))
             seen.add(f['filter'])
         for it in self.profile['colors']['items']:
-            if not it['enabled']:
+            if not it['enabled'] or it['name'] in special:
                 continue
-            if present is not None and it['name'] not in present[it['scope']]:
+            if present is not None and it['name'] not in (present['own'] | present['link']):
                 continue   # РБ нет в этой модели — показываем отдельной строкой внизу
             fname = vm_colors.filter_name(it, shared)
-            if fname in seen:
+            if fname in seen or any(r['name'] == it['name'] for r in rows):
                 continue
-            rows.append({'filter': fname, 'name': it['name'], 'scope': it['scope'],
+            scope = ('own' if it['name'] in present['own'] else 'link') if present else it['scope']
+            rows.append({'filter': fname, 'name': it['name'], 'scope': scope,
                          'enabled': False, 'color': it['color'],
                          'transparency': it['transparency'], 'on_view': False})
         return rows
@@ -892,9 +959,27 @@ class Controller(object):
         rows = self.color_rows()
         on_view = sum(1 for r in rows if r['on_view'])
         self.colors_state_label.Text = (
-            u'На виде фильтров 3_ВСЕ_РБ_: {0}, ещё в схеме: {1}. Плитка — показать/скрыть '
-            u'элементы, квадрат — цвет, ползунок — прозрачность.'.format(on_view, len(rows) - on_view))
-        if not rows:
+            u'Фильтры в списке: {0}, ещё в схеме: {1}. Квадрат — цвет, ползунок — прозрачность.'.format(
+                on_view, len(rows) - on_view))
+        self.overlay_matches = bool(self.overlay and info and
+            vm_scheme.same_overlay(info, self.applied_colors, self.profile['colors']))
+        if self.overlay:
+            panel.Children.Add(_text(self.overlay))
+            if not self.overlay_matches:
+                panel.Children.Add(_text(u'На виде другая схема. Нажмите «Применить».', gray=True))
+        groups = vm_scheme.panel_groups(info, self.profile['colors']) if info else []
+        if groups and self.overlay_key in self.paused_views:
+            panel.Children.Add(_text(u'Подсветка выключена. Включить в ⚙ → «Повторяющиеся РБ».', gray=True))
+        elif groups:
+            panel.Children.Add(_text(u'По моделям · изменения видны сразу. РБ с «Авто» скрыты.', gray=True))
+            for group in groups:
+                panel.Children.Add(self.color_row(group, None))
+                if self.model_open.get(group['model'], group['color'] is None):
+                    for cell in group['members']:
+                        detail = self.color_row(cell, None)
+                        detail.Margin = Thickness(26, 1, 0, 1)
+                        panel.Children.Add(detail)
+        if not rows and not groups and not self.overlay:
             panel.Children.Add(_text(u'На виде нет фильтров 3_ВСЕ_РБ_, схема пуста — нажмите ⚙.',
                                      gray=True))
         for scope, title, present in (('own', u'Наша модель', own), ('link', u'В связях', linked)):
@@ -951,9 +1036,58 @@ class Controller(object):
         drop = set((it['scope'], it['name']) for it in missing)
         self.profile['colors']['items'] = [it for it in self.profile['colors']['items']
                                            if (it['scope'], it['name']) not in drop]
-        self.save_profile()
+        if not self.save_profile():
+            return
         self.render_colors()
         self.status(u'Убрано из схемы: {0}.'.format(len(drop)))
+
+    def model_summary(self, group):
+        key = group['model']
+        count = len(group['names'])
+        # One-color models start folded. Different individual colors remain inspectable.
+        expanded = self.model_open.get(key, group['color'] is None)
+        line = Grid()
+        line.Margin = Thickness(0, 3, 0, 3)
+        for width in (GridLength(23), GridLength(23), GridLength(1, GridUnitType.Star), GridLength(40)):
+            col = ColumnDefinition()
+            col.Width = width
+            line.ColumnDefinitions.Add(col)
+        arrow = Button()
+        arrow.Content = u'▾' if expanded else u'▸'
+        arrow.ToolTip = u'Свернуть рабочие наборы' if expanded else u'Показать рабочие наборы'
+        arrow.Padding = Thickness(0)
+        arrow.Tag = (key, expanded)
+        arrow.Click += self.toggle_model_list
+        check = CheckBox()
+        check.Margin = Thickness(5, 0, 0, 0)
+        check.VerticalAlignment = VerticalAlignment.Center
+        check.IsChecked = group['enabled']
+        check.Tag = group
+        check.ToolTip = u'Включить или выключить окраску перечисленных РБ этой модели'
+        check.Click += self.toggle_model_colors
+        title = _text(group['title'])
+        title.FontWeight = FontWeights.SemiBold
+        title.TextWrapping = TextWrapping.Wrap
+        title.TextTrimming = getattr(TextTrimming, 'None')
+        title.ToolTip = group['title']
+        total = _text(u'{0}/{1}'.format(group['count'], count), gray=True)
+        total.HorizontalAlignment = HorizontalAlignment.Center
+        total.ToolTip = u'Включено РБ в схеме из общего числа в этой группе'
+        for i, ctl in enumerate((arrow, check, title, total)):
+            Grid.SetColumn(ctl, i)
+            line.Children.Add(ctl)
+        return line
+
+    def toggle_model_list(self, sender, args):
+        model, expanded = sender.Tag
+        self.model_open[model] = not expanded
+        self.render_colors()
+
+    def toggle_model_colors(self, sender, args):
+        group = sender.Tag
+        enable = group['enabled'] is not True
+        sender.IsChecked = group['enabled']
+        self.request('cell_edit', row=group, action='enable', value=enable)
 
     def color_row(self, row, present):
         grid = Grid()
@@ -964,7 +1098,14 @@ class Controller(object):
             col.Width = width
             grid.ColumnDefinitions.Add(col)
         caption = vm_profile.short_workset_name(row['name'], self.profile['workset_names'])
-        if not row['on_view']:
+        if 'members' in row:
+            tile = self.model_summary(row)
+        elif row.get('model'):
+            state = ('on' if self.overlay_matches else 'none') if row['enabled'] else 'off'
+            tip = u'{0} · {1}\n{2} подсветку. Видимость элементов не меняется.'.format(
+                row['title'], row['name'], u'Выключить' if row['enabled'] else u'Включить')
+            tip += u' Подсветка обновляется сразу на этом виде.'
+        elif not row['on_view']:
             state = 'none'
             tip = u'{0}\nФильтра на виде нет — нажмите «Применить».'.format(row['name'])
             if self.color_info and row['name'] not in present:
@@ -974,7 +1115,8 @@ class Controller(object):
             tip = u'{0}\nЭлементы {1}. Нажмите, чтобы {2}. Фильтр: {3}.'.format(
                 row['name'], u'видны' if row['enabled'] else u'скрыты',
                 u'скрыть' if row['enabled'] else u'показать', row['filter'])
-        tile = self.tile(caption, state, tip, row, self.on_color_tile)
+        if 'members' not in row:
+            tile = self.tile(caption, state, tip, row, self.on_color_tile)
         color = row['color'] or [200, 200, 200]
         swatch = Button()
         swatch.Style = self.tile_style
@@ -982,6 +1124,11 @@ class Controller(object):
         swatch.BorderBrush = Brushes.Gray
         swatch.Margin = Thickness(4, 2, 2, 2)
         swatch.ToolTip = u'Цвет — нажмите, чтобы изменить'
+        if 'members' in row:
+            swatch.ToolTip = u'Задать цвет всем РБ в этой группе и включить их окраску'
+            if not row['color']:
+                swatch.Content = u'…'
+                swatch.ToolTip = u'Разные цвета. Нажмите, чтобы выбрать один цвет для всей группы.'
         swatch.Tag = row
         swatch.Click += self.on_color_swatch
         slider = Slider()
@@ -989,15 +1136,18 @@ class Controller(object):
         slider.Maximum = 100
         slider.TickFrequency = 5
         slider.IsSnapToTickEnabled = True
-        slider.Value = row['transparency']
+        slider.Value = row['transparency'] or 0
         slider.VerticalAlignment = VerticalAlignment.Center
         slider.ToolTip = u'Прозрачность'
+        if 'members' in row:
+            slider.ToolTip = u'Прозрачность всех РБ в этой группе'
         slider.Tag = row
-        value = _text(u'{0}%'.format(row['transparency']))
+        value = _text(u'—' if row['transparency'] is None else u'{0}%'.format(row['transparency']))
         value.FontSize = 11
         value.Margin = Thickness(4, 0, 0, 0)
         slider.ValueChanged += self._slider_label(value)
         slider.PreviewMouseUp += self.on_color_slider
+        slider.KeyUp += self.on_color_slider
         for col, ctl in enumerate((tile, swatch, slider, value)):
             Grid.SetColumn(ctl, col)
             grid.Children.Add(ctl)
@@ -1015,7 +1165,7 @@ class Controller(object):
         items = self.profile['colors']['items']
         index = None
         for i, it in enumerate(items):
-            if it['scope'] == row['scope'] and it['name'] == row['name']:
+            if it['name'] == row['name']:
                 index = i
                 break
         if index is None:
@@ -1031,67 +1181,123 @@ class Controller(object):
 
     def on_color_tile(self, sender, args):
         row = sender.Tag
+        if row.get('model'):
+            self.request('cell_edit', row=row, action='toggle')
+            return
         if not row['on_view']:
             self.status(unicode(sender.ToolTip).replace(u'\n', u' '))
             return
-        index = self.ensure_item(row)
-        self.save_profile()
-        self.request('colors_toggle', index=index, fname=row['filter'], on=not row['enabled'])
+        self.request('colors_toggle', row=row, on=not row['enabled'])
+
+    def edit_overlay(self, uidoc, row, action, value):
+        info = vm_colors.scan(uidoc.Document)
+        old = self.profile['colors']
+        matrix = vm_matrix.Matrix(info, old, PALETTE)
+        name, model = row['name'], row['model']
+        if 'members' in row:
+            matrix.edit_model(model, row['names'], action, value)
+        elif not matrix.in_panel(name, model):
+            raise ValueError(u'Изменился состав моделей. Повторите настройку.')
+        elif action == 'rgb':
+            matrix.set_cell(name, model, value)
+        elif action == 'alpha':
+            matrix.set_opacity(name, model, value)
+        else:
+            matrix.toggle(name, model)
+        updated = matrix.snapshot()
+        previous = vm_dc.current()
+        vm_colors.preview(uidoc, updated, vm_scheme.route(info, updated))
+        self.profile['colors'] = updated
+        if not self.save_profile():
+            self.profile['colors'] = old
+            vm_dc.restore(uidoc, previous)
+            self.refresh(self.uiapp)
+            return
+        self.refresh(self.uiapp)
+        self.status(u'Подсветка обновлена на этом виде.' if self.overlay else u'Подсветка отключена.')
 
     def on_color_swatch(self, sender, args):
-        row = sender.Tag
-        rgb = pick_color(row['color'] or [200, 200, 200])
-        if rgb is None:
-            return
-        index = self.ensure_item(row)
-        self.profile['colors']['items'][index]['color'] = rgb
-        self.save_profile()
-        self.render_colors()
-        self.request('colors_update', index=index, fname=row['filter'])
+        self.request('color_pick', row=sender.Tag)
 
     def on_color_slider(self, sender, args):
         row = sender.Tag
         value = int(round(sender.Value))
         if value == row['transparency']:
             return
-        index = self.ensure_item(row)
-        self.profile['colors']['items'][index]['transparency'] = value
-        self.save_profile()
-        self.request('colors_update', index=index, fname=row['filter'])
+        if row.get('model'):
+            self.request('cell_edit', row=row, action='alpha', value=value)
+            return
+        self.request('colors_update', row=row, alpha=value)
 
     def on_colors_take(self, sender, args):
         rows = [r for r in self.color_rows() if r['on_view']]
         if not rows:
             self.status(u'На виде нет фильтров 3_ВСЕ_РБ_ — забирать нечего.')
             return
-        for row in rows:
-            self.ensure_item(row)
-        self.save_profile()
+        old = self.profile['colors']
+        self.profile['colors'] = vm_scheme.take(old, rows)
+        if not self.save_profile():
+            self.profile['colors'] = old
+            return
         self.render_colors()
         self.status(u'В схему взято с вида: {0} РБ. Теперь их можно применить в другой модели.'
                     .format(len(rows)))
 
     def on_colors_setup(self, sender, args):
+        self.request('colors_setup')
+
+    def edit_colors(self):
         info = self.color_info
         if not info or (not info['own'] and not info['links']):
             self.status(u'Откройте модель с рабочими наборами или связями.')
             return
-        editor = ColorEditor(info, self.profile['colors'], self.uiapp.MainWindowHandle)
+        editor = vm_color_editor.ColorEditor(info, self.profile['colors'], self.uiapp.MainWindowHandle,
+                                             self.overlay_key not in self.paused_views)
         result = editor.show()
         if result is None:
             return
+        old = self.profile['colors']
         self.profile['colors'] = result
-        self.save_profile()
-        self.render_colors()
-        self.status(u'Схема цветов сохранена. Нажмите «Применить», чтобы перенести её на вид.')
+        if not self.save_profile():
+            self.profile['colors'] = old
+            return
+        uidoc = self.uiapp.ActiveUIDocument
+        plan = vm_scheme.route(info, result)
+        paused = result['split'] and not editor.preview_box.IsChecked
+        try:
+            if paused:
+                if vm_dc.active(uidoc.ActiveView):
+                    vm_dc.remove(uidoc)
+            else:
+                vm_colors.preview(uidoc, result, plan)
+        except Exception as exc:
+            self.refresh(self.uiapp)
+            self.status(u'Схема сохранена. Не удалось обновить подсветку: {0}'.format(unicode(exc)))
+            return
+        if paused:
+            self.paused_views.add(self.overlay_key)
+        else:
+            self.paused_views.discard(self.overlay_key)
+        self.refresh(self.uiapp)
+        if not result['split']:
+            self.status(u'Схема сохранена. Для обновления фильтров нажмите «Применить».')
+            return
+        if paused:
+            msg = u'Подсветка на этом виде выключена.'
+        elif self.overlay:
+            msg = u'Подсветка на этом виде обновлена.'
+        else:
+            msg = u'Нет выбранных РБ для подсветки.'
+        self.status(u'Схема сохранена. ' + msg + u' Для фильтров нажмите «Применить».')
+
+    def confirm_filter_template(self, name, count):
+        return MessageBox.Show(
+            u'Изменить фильтры шаблона «{0}»? Изменения затронут виды: {1}.'.format(name, count),
+            u'View Manager', MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes
 
     def on_colors_apply(self, sender, args):
-        if not any(i['enabled'] for i in self.profile['colors']['items']):
-            self.status(u'Схема пуста — сначала настройте цвета (⚙).')
-            return
-        enabled = [i for i in self.profile['colors']['items'] if i['enabled']]
-        if self.color_info and len(self.missing_colors()) == len(enabled):
-            self.status(u'Ни одного РБ из схемы нет в этой модели — настройте цвета (⚙).')
+        if not self.color_info or not vm_scheme.route(self.color_info, self.profile['colors'])['managed']:
+            self.status(u'В этой модели нет настроенных РБ. Откройте настройки цветов (⚙).')
             return
         self.request('colors_apply')
 
@@ -1146,8 +1352,13 @@ class Controller(object):
             dlg.SelectedPath = self.profile['templates_folder']
         if dlg.ShowDialog() != DialogResult.OK:
             return
-        self.profile['templates_folder'] = dlg.SelectedPath
-        self.save_profile()
+        try:
+            updated = dict(self.profile, templates_folder=dlg.SelectedPath)
+            vm_profile.save(updated)
+        except Exception as exc:
+            self.status(u'Не удалось сохранить папку шаблонов: {0}'.format(unicode(exc)))
+            return
+        self.profile = updated
         self.render_templates()
         self.status(u'Папка шаблонов: {0}'.format(dlg.SelectedPath))
 
@@ -1219,14 +1430,17 @@ class Controller(object):
 
     def on_allow_template(self, sender, args):
         self.profile['allow_template'] = bool(self.allow_template_box.IsChecked)
-        self.save_profile()
+        if not self.save_profile():
+            return
         self.request('refresh')
 
     def save_profile(self):
         try:
-            vm_profile.save(self.profile)
+            vm_profile.save(self.profile, preserve_folder=True)
+            return True
         except Exception as exc:
             self.status(u'Не удалось сохранить настройки: {0}'.format(unicode(exc)))
+            return False
 
     def on_save_profile(self, sender, args):
         dlg = SaveFileDialog()
@@ -1248,11 +1462,15 @@ class Controller(object):
         if dlg.ShowDialog() != True:
             return
         try:
-            self.profile = vm_profile.read_file(dlg.FileName)
+            imported = vm_profile.read_file(dlg.FileName)
+            if not imported['templates_folder']:
+                imported['templates_folder'] = (vm_profile.load()['templates_folder']
+                                                or self.profile['templates_folder'])
+            vm_profile.save(imported)
         except Exception as exc:
             self.status(u'Не удалось загрузить профиль: {0}'.format(unicode(exc)))
             return
-        self.save_profile()
+        self.profile = imported
         self.allow_template_box.IsChecked = self.profile['allow_template']
         self.status(u'Профиль загружен: {0}'.format(dlg.FileName))
         self.request('refresh')
@@ -1382,207 +1600,22 @@ PALETTE = ((231, 76, 60), (52, 152, 219), (46, 204, 113), (243, 156, 18), (155, 
 
 
 def pick_color(rgb):
-    """Стандартное окно выбора цвета Windows. Возвращает [r, g, b] или None."""
-    clr.AddReference('System.Windows.Forms')
-    clr.AddReference('System.Drawing')
-    from System.Windows.Forms import ColorDialog, DialogResult
-    from System.Drawing import Color as DColor
-    dlg = ColorDialog()
-    dlg.FullOpen = True
-    dlg.Color = DColor.FromArgb(*rgb)
-    if dlg.ShowDialog() != DialogResult.OK:
-        return None
-    return [int(dlg.Color.R), int(dlg.Color.G), int(dlg.Color.B)]
-
-
-class ColorEditor(object):
-    """Окно «Цвета по рабочим наборам»: модели слева, РБ выбранной модели справа."""
-
-    NAMES = ('sources_list', 'source_title', 'source_hint', 'search_box', 'all_on_button',
-             'all_off_button', 'rows_panel', 'param_box', 'ok_button', 'show_all_box')
-    PREFIX = u'2_'   # красим только рабочие наборы раздела (2_…), 0_ и 1_ — связи и служебные
-
-    def __init__(self, info, colors, owner_hwnd):
-        self.win = _load_xaml('vm_colors.xaml')
-        for name in self.NAMES:
-            setattr(self, name, self.win.FindName(name))
-        _owner_window(self.win, owner_hwnd)
-        self.info = info
-        self.shared = vm_colors.shared_names(info)
-        self.items = dict(((it['scope'], it['name']), copy.deepcopy(it)) for it in colors['items'])
-        self.original = set(self.items.keys())
-        self.param_box.Text = colors['param']
-        self.result = None
-        self.sources = [(u'Эта модель', 'own', info['own'])]
-        for link in info['links']:
-            self.sources.append((link['title'], 'link', link['worksets']))
-        for _ in self.sources:
-            self.sources_list.Items.Add(u'')
-        self.update_source_counts()
-        self.sources_list.SelectionChanged += self.on_source
-        self.show_all_box.Click += self.on_show_all
-        self.search_box.TextChanged += self.on_search
-        self.all_on_button.Click += self._bulk(True)
-        self.all_off_button.Click += self._bulk(False)
-        self.ok_button.Click += self.on_ok
-        self.sources_list.SelectedIndex = 0 if self.sources else -1
-
-    def show(self):
-        self.win.ShowDialog()
-        return self.result
-
-    def visible_names(self, names):
-        if self.show_all_box.IsChecked:
-            return names
-        return [n for n in names if n.startswith(self.PREFIX)]
-
-    def on_show_all(self, sender, args):
-        self.update_source_counts()
-        self.render()
-
-    def current(self):
-        i = self.sources_list.SelectedIndex
-        if i < 0:
+    """Use the native modal Revit chooser from an ExternalEvent."""
+    from Autodesk.Revit.UI import ColorSelectionDialog, ItemSelectionDialogResult
+    from Autodesk.Revit.DB import Color as RevitColor
+    dlg = ColorSelectionDialog()
+    try:
+        dlg.OriginalColor = RevitColor(*rgb)
+        if dlg.Show() != ItemSelectionDialogResult.Confirmed:
             return None
-        title, scope, names = self.sources[i]
-        return title, scope, self.visible_names(names)
+        chosen = dlg.SelectedColor
+        return [int(chosen.Red), int(chosen.Green), int(chosen.Blue)]
+    finally:
+        dlg.Dispose()
 
-    def item(self, scope, name, create=False):
-        key = (scope, name)
-        if key not in self.items and create:
-            color = PALETTE[len(self.items) % len(PALETTE)]
-            self.items[key] = {'name': name, 'scope': scope, 'enabled': False,
-                               'color': list(color), 'transparency': 0}
-        return self.items.get(key)
 
-    def update_source_counts(self):
-        index = self.sources_list.SelectedIndex
-        for i, (title, scope, names) in enumerate(self.sources):
-            names = self.visible_names(names)
-            on = sum(1 for n in names if (self.items.get((scope, n)) or {}).get('enabled'))
-            text = u'{0}   ({1}/{2})'.format(title, on, len(names))
-            if self.sources_list.Items[i] != text:
-                self.sources_list.SelectionChanged -= self.on_source
-                self.sources_list.Items.RemoveAt(i)
-                self.sources_list.Items.Insert(i, text)
-                self.sources_list.SelectionChanged += self.on_source
-        self.sources_list.SelectedIndex = index
-
-    def on_source(self, sender, args):
-        self.render()
-
-    def on_search(self, sender, args):
-        self.render()
-
-    def render(self):
-        self.rows_panel.Children.Clear()
-        src = self.current()
-        if src is None:
-            return
-        title, scope, names = src
-        self.source_title.Text = title
-        if scope == 'own':
-            self.source_hint.Text = u'Рабочие наборы нашей модели.'
-        else:
-            self.source_hint.Text = (u'Рабочие наборы внутри связи. Цвет РБ общий для всех связей, '
-                                     u'где есть РБ с таким именем.')
-        if not names:
-            self.rows_panel.Children.Add(_text(
-                u'Нет рабочих наборов с префиксом 2_. Отметьте «Показать все РБ», если нужны другие.',
-                gray=True))
-            return
-        for name in names:
-            if _matches(name, self.search_box.Text):
-                self.rows_panel.Children.Add(self.row(scope, name))
-
-    def row(self, scope, name):
-        it = self.item(scope, name, create=True)
-        grid = Grid()
-        grid.Margin = Thickness(0, 2, 0, 2)
-        for width in (GridLength(1, GridUnitType.Star), GridLength(44), GridLength(130),
-                      GridLength(40)):
-            col = ColumnDefinition()
-            col.Width = width
-            grid.ColumnDefinitions.Add(col)
-        cb = CheckBox()
-        cb.VerticalAlignment = VerticalAlignment.Center
-        label = StackPanel()
-        label.Children.Add(_text(name))
-        if name in self.shared:
-            hint = _text(u'есть и у нас, и в связях — различается по «{0}»'.format(
-                self.param_box.Text), gray=True)
-            hint.FontSize = 10.5
-            hint.Foreground = TEXT_ORANGE
-            label.Children.Add(hint)
-        cb.Content = label
-        cb.IsChecked = it['enabled']
-        cb.Click += self._toggle(it)
-        swatch = Button()
-        swatch.Width = 34
-        swatch.Height = 20
-        swatch.ToolTip = u'Выбрать цвет'
-        swatch.Background = SolidColorBrush(Color.FromRgb(*it['color']))
-        swatch.Click += self._pick(it, swatch)
-        slider = Slider()
-        slider.Minimum = 0
-        slider.Maximum = 100
-        slider.TickFrequency = 5
-        slider.IsSnapToTickEnabled = True
-        slider.Value = it['transparency']
-        slider.VerticalAlignment = VerticalAlignment.Center
-        value = _text(u'{0} %'.format(it['transparency']))
-        value.Margin = Thickness(6, 0, 0, 0)
-        slider.ValueChanged += self._slide(it, value)
-        for col, ctl in enumerate((cb, swatch, slider, value)):
-            Grid.SetColumn(ctl, col)
-            grid.Children.Add(ctl)
-        return grid
-
-    def _toggle(self, it):
-        def handler(sender, args):
-            it['enabled'] = bool(sender.IsChecked)
-            self.update_source_counts()
-        return handler
-
-    def _pick(self, it, swatch):
-        def handler(sender, args):
-            rgb = pick_color(it['color'])
-            if rgb is not None:
-                it['color'] = rgb
-                swatch.Background = SolidColorBrush(Color.FromRgb(*it['color']))
-                if not it['enabled']:
-                    it['enabled'] = True
-                    self.render()
-                    self.update_source_counts()
-        return handler
-
-    def _slide(self, it, label):
-        def handler(sender, args):
-            it['transparency'] = int(round(sender.Value))
-            label.Text = u'{0} %'.format(it['transparency'])
-        return handler
-
-    def _bulk(self, on):
-        def handler(sender, args):
-            src = self.current()
-            if src is None:
-                return
-            _, scope, names = src
-            for name in names:
-                if _matches(name, self.search_box.Text):
-                    self.item(scope, name, create=True)['enabled'] = on
-            self.render()
-            self.update_source_counts()
-        return handler
-
-    def on_ok(self, sender, args):
-        param = (self.param_box.Text or u'').strip() or u'SMNX_Фильтр'
-        items = sorted(self.items.values(), key=lambda i: (i['scope'] != 'own', i['name'].lower()))
-        # храним включённые и те, что уже были в профиле (цвет не теряется при выключении);
-        # строки, которые лишь показались в окне, не сохраняем
-        keep = [i for i in items if i['enabled'] or (i['scope'], i['name']) in self.original]
-        self.result = {'param': param, 'items': keep}
-        self.win.DialogResult = True
+# Keep the editor bound in the panel engine across external event callbacks.
+from eomtools import vm_matrix, vm_color_editor
 
 
 def _find_parent(element, cls):
@@ -1621,19 +1654,13 @@ DRAG_FORMAT = 'EOM.ViewManager.Worksets'
 
 
 class BucketBoard(object):
-    """Вкладка «Группы» или «Подгруппы»: слева все РБ модели, справа карточки.
+    """РБ добавляются в одну или несколько групп вручную или по маске.
+    Между карточками перетаскивание переносит РБ, а с Ctrl копирует его."""
 
-    РБ перетаскиваются из списка в карточку (в списке остаются — один РБ может быть
-    в нескольких карточках), между карточками (перенос; с Ctrl — копия) и обратно
-    в список (убрать из карточки). Подгруппы дополнительно могут собирать РБ
-    автоматически — по маске имени или «всё остальное»."""
-
-    def __init__(self, editor, kind):
+    def __init__(self, editor):
         self.ed = editor
-        self.kind = kind                       # 'groups' | 'sections'
-        self.sections = kind == 'sections'
-        self.buckets = editor.sections if self.sections else editor.groups
-        self.word = u'подгруппа' if self.sections else u'группа'
+        self.buckets = editor.groups
+        self.word = u'группа'
         self.selected = 0 if self.buckets else None
         self.cards = []
         self.left = {}                         # имя РБ -> (ListBoxItem, подпись)
@@ -1675,8 +1702,7 @@ class BucketBoard(object):
         top.Children.Add(self.search)
         self.only_free = CheckBox()
         self.only_free.Margin = Thickness(0, 0, 0, 6)
-        self.only_free.Content = _text(u'Только не разложенные вручную' if self.sections
-                                       else u'Только без группы')
+        self.only_free.Content = _text(u'Только не распределённые вручную')
         self.only_free.Click += self.on_filter
         top.Children.Add(self.only_free)
         dock.Children.Add(top)
@@ -1711,13 +1737,12 @@ class BucketBoard(object):
         add.Click += self.on_add
         DockPanel.SetDock(add, Dock.Left)
         bar.Children.Add(add)
-        if self.sections:
-            reset = Button()
-            reset.Content = u'По умолчанию'
-            reset.ToolTip = u'Вернуть подгруппы 0 — Связи, 1 — Второстепенные, 2 — ЭОМ, Прочие'
-            reset.Click += self.on_reset
-            DockPanel.SetDock(reset, Dock.Right)
-            bar.Children.Add(reset)
+        reset = Button()
+        reset.Content = u'По умолчанию'
+        reset.ToolTip = u'Вернуть группы 0 — Связи, 1 — Второстепенные, 2 — ЭОМ, Прочие'
+        reset.Click += self.on_reset
+        DockPanel.SetDock(reset, Dock.Right)
+        bar.Children.Add(reset)
         right.Children.Add(bar)
         scroll = ScrollViewer()
         scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto
@@ -1761,13 +1786,7 @@ class BucketBoard(object):
         """{индекс карточки: [(имя, 'manual'|'auto'|'missing')]}."""
         names = self.ed.model_names
         known = set(names)
-        if self.sections:
-            raw = vm_profile.section_members(names, self.buckets)
-        else:
-            raw = {}
-            for i, g in enumerate(self.buckets):
-                chosen = set(g['worksets'])
-                raw[i] = [(n, 'manual') for n in names if n in chosen]
+        raw = vm_profile.section_members(names, self.buckets)
         result = {}
         for i, b in enumerate(self.buckets):
             part = list(raw.get(i, []))
@@ -1788,8 +1807,8 @@ class BucketBoard(object):
         shown = 0
         for name, (item, tags) in self.left.items():
             if name in manual:
-                tags.Text = (u'вручную: ' if self.sections else u'в: ') + u', '.join(manual[name])
-            elif self.sections and name in auto:
+                tags.Text = u'вручную: ' + u', '.join(manual[name])
+            elif name in auto:
                 tags.Text = u'авто: ' + u', '.join(auto[name])
             else:
                 tags.Text = u'без группы'
@@ -1933,17 +1952,12 @@ class BucketBoard(object):
         return u'{0} {1}'.format(base, n)
 
     def create(self, names=None, render=True):
-        if self.sections:
-            bucket = vm_profile.new_section(self.unique_name(), names)
-            # новую подгруппу ставим перед «всем остальным»
-            pos = len(self.buckets)
-            for i, b in enumerate(self.buckets):
-                if b.get('rest'):
-                    pos = i
-                    break
-        else:
-            bucket = {'name': self.unique_name(), 'worksets': list(names or [])}
-            pos = len(self.buckets)
+        bucket = vm_profile.new_section(self.unique_name(), names)
+        pos = len(self.buckets)
+        for i, b in enumerate(self.buckets):
+            if b.get('rest'):
+                pos = i
+                break
         self.buckets.insert(pos, bucket)
         self.selected = pos
         self.focus_name = True
@@ -1955,7 +1969,7 @@ class BucketBoard(object):
         self.create()
 
     def on_reset(self, sender, args):
-        answer = MessageBox.Show(self.ed.win, u'Вернуть подгруппы по умолчанию? Ваши подгруппы '
+        answer = MessageBox.Show(self.ed.win, u'Вернуть группы по умолчанию? Ваши группы '
                                  u'удалятся.', u'View Manager', MessageBoxButton.YesNo,
                                  MessageBoxImage.Question)
         if answer != MessageBoxResult.Yes:
@@ -2006,7 +2020,7 @@ class BucketBoard(object):
         card.Style = self.ed.style('Card')
         card.Margin = Thickness(0, 0, 0, 8)
         card.Tag = index
-        hidden = self.sections and bucket.get('hidden')
+        hidden = bucket.get('hidden')
         if hidden:
             card.Opacity = 0.6
         box = StackPanel()
@@ -2017,11 +2031,10 @@ class BucketBoard(object):
             tools.Orientation = Orientation.Horizontal
             DockPanel.SetDock(tools, Dock.Right)
             icon = self.ed.style('Icon')
-            if self.sections:
-                tools.Children.Add(_icon_button(
-                    u'' if hidden else u'',
-                    u'Показать на панели' if hidden else u'Скрыть на панели',
-                    self._bucket_handler(self.toggle_hidden, index), icon))
+            tools.Children.Add(_icon_button(
+                u'' if hidden else u'',
+                u'Показать на панели' if hidden else u'Скрыть на панели',
+                self._bucket_handler(self.toggle_hidden, index), icon))
             up = _icon_button(u'', u'Выше', self._bucket_handler(self.move, index, -1), icon)
             up.IsEnabled = index > 0
             down = _icon_button(u'', u'Ниже', self._bucket_handler(self.move, index, 1), icon)
@@ -2056,8 +2069,7 @@ class BucketBoard(object):
             name_box.LostFocus += self._lost_focus_left
             header.Children.Add(name_box)
         box.Children.Add(header)
-        if self.sections:
-            box.Children.Add(self.auto_row(index, bucket))
+        box.Children.Add(self.auto_row(index, bucket))
         chips = WrapPanel()
         chips.Margin = Thickness(0, 8, 0, 0)
         for name, how in part:
@@ -2082,13 +2094,13 @@ class BucketBoard(object):
             note = TextBlock()
             note.Style = self.ed.style('Hint')
             note.Margin = Thickness(0, 4, 0, 0)
-            note.Text = u'Сюда сами попадают РБ, которые не попали ни в одну другую подгруппу.'
+            note.Text = u'Сюда сами попадают РБ, которые не попали ни в одну другую группу.'
             return note
         row = DockPanel()
         row.Margin = Thickness(0, 4, 0, 0)
         label = TextBlock()
         label.Style = self.ed.style('Hint')
-        label.Text = u'Ещё автоматически, по началу имени:'
+        label.Text = u'Маски имён РБ'
         label.VerticalAlignment = VerticalAlignment.Center
         label.Margin = Thickness(0, 0, 6, 0)
         DockPanel.SetDock(label, Dock.Left)
@@ -2122,7 +2134,7 @@ class BucketBoard(object):
             label.FontStyle = FontStyles.Italic
         row.Children.Add(label)
         if how == 'auto':
-            chip.ToolTip = (u'{0}\nПопал автоматически. Перетащите в другую подгруппу, '
+            chip.ToolTip = (u'{0}\nПопал автоматически. Перетащите в другую группу, '
                             u'чтобы перенести.'.format(name))
         else:
             chip.ToolTip = name
@@ -2191,8 +2203,8 @@ class BucketBoard(object):
 
     def delete(self, index):
         name = self.buckets[index]['name']
-        answer = MessageBox.Show(self.ed.win, u'Удалить {0} «{1}»? Рабочие наборы останутся в '
-                                 u'модели.'.format(self.word, name), u'View Manager',
+        answer = MessageBox.Show(self.ed.win, u'Удалить группу «{0}»? Рабочие наборы останутся в '
+                                 u'модели.'.format(name), u'View Manager',
                                  MessageBoxButton.YesNo, MessageBoxImage.Question)
         if answer != MessageBoxResult.Yes:
             return
@@ -2277,12 +2289,12 @@ class BucketBoard(object):
 
 
 class GroupEditor(object):
-    """Окно настройки рабочих наборов: группы, подгруппы (перетаскиванием) и наименование."""
+    """Окно настройки рабочих наборов: группы и наименование."""
 
-    NAMES = ('tabs', 'groups_tab', 'sections_tab', 'ok_button', 'footer_hint',
+    NAMES = ('tabs', 'groups_tab', 'ok_button', 'footer_hint',
              'rules_panel', 'preview_panel', 'add_rule_button')
 
-    def __init__(self, model_names, groups, naming, sections, owner_hwnd, tab=0):
+    def __init__(self, model_names, groups, naming, owner_hwnd, tab=0):
         self.win = _load_xaml('vm_groups.xaml')
         for name in self.NAMES:
             setattr(self, name, self.win.FindName(name))
@@ -2290,15 +2302,12 @@ class GroupEditor(object):
         self.model_names = list(model_names)
         self.groups = copy.deepcopy(groups)
         self.naming = copy.deepcopy(naming)
-        self.sections = copy.deepcopy(sections)
         self.drag = None
         self.result = None
-        self.footer_hint.Text = (u'Группы и подгруппы хранятся по именам РБ в вашем профиле — '
+        self.footer_hint.Text = (u'Группы хранятся по именам РБ в вашем профиле — '
                                  u'в других проектах с такими же РБ они тоже сработают.')
-        self.groups_board = BucketBoard(self, 'groups')
+        self.groups_board = BucketBoard(self)
         self.groups_tab.Content = self.groups_board.root
-        self.sections_board = BucketBoard(self, 'sections')
-        self.sections_tab.Content = self.sections_board.root
         self.add_rule_button.Click += self.on_add_rule
         self.render_rules()
         self.ok_button.Click += self.on_ok
@@ -2382,11 +2391,12 @@ class GroupEditor(object):
                                      gray=True))
 
     def on_ok(self, sender, args):
+        self.ok_button.Focus()  # зафиксировать маску при Enter до чтения карточек
         # порядок наборов — как в модели, отсутствующие в конце
         order = dict((n, i) for i, n in enumerate(self.model_names))
-        for bucket in self.groups + self.sections:
+        for bucket in self.groups:
             bucket['name'] = (bucket['name'] or u'').strip() or u'Без названия'
             bucket['worksets'].sort(key=lambda n: (order.get(n, len(order)), n.lower()))
         self.naming['rules'] = [r for r in self.naming['rules'] if r['find']]
-        self.result = (self.groups, self.naming, self.sections)
+        self.result = (self.groups, self.naming)
         self.win.DialogResult = True
