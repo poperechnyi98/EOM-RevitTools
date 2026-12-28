@@ -1794,9 +1794,10 @@ class BucketBoard(object):
             else:
                 tags.Text = u'без группы'
             visible = _matches(name, query) and not (free_only and name in manual)
-            item.Visibility = Visibility.Visible if visible else Visibility.Collapsed
-            if not visible:
+            # Shift может выделить и скрытые строки. Не возвращаем их выделение при смене фильтра.
+            if not visible or item.Visibility != Visibility.Visible:
                 item.IsSelected = False
+            item.Visibility = Visibility.Visible if visible else Visibility.Collapsed
             shown += 1 if visible else 0
         self.left_count.Text = u'{0} из {1}'.format(shown, len(self.left))
 
@@ -1804,7 +1805,8 @@ class BucketBoard(object):
         self.update_left()
 
     def selected_names(self):
-        return [i.Tag for i in self.listbox.SelectedItems if i.Tag]
+        return [i.Tag for i in self.listbox.SelectedItems
+                if i.Tag and i.Visibility == Visibility.Visible]
 
     def on_list_down(self, sender, args):
         item = _find_parent(args.OriginalSource, ListBoxItem)
@@ -1814,7 +1816,7 @@ class BucketBoard(object):
         self.pending_select = None
         # нажатие на уже выделенный РБ при нескольких выделенных не должно сбрасывать
         # выделение — иначе нельзя перетащить сразу несколько
-        if (item is not None and item.IsSelected and self.listbox.SelectedItems.Count > 1
+        if (item is not None and item.IsSelected and len(self.selected_names()) > 1
                 and Keyboard.Modifiers == MOD_NONE):
             self.pending_select = item
             args.Handled = True
@@ -1834,7 +1836,8 @@ class BucketBoard(object):
                 abs(pos.Y - self.drag_start.Y) < SystemParameters.MinimumVerticalDragDistance):
             return
         names = self.selected_names()
-        if not names and self.drag_item is not None and self.drag_item.Tag:
+        if (not names and self.drag_item is not None and self.drag_item.Tag
+                and self.drag_item.Visibility == Visibility.Visible):
             names = [self.drag_item.Tag]
         self.drag_start = None
         self.pending_select = None
