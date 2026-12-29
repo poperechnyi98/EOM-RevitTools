@@ -39,17 +39,20 @@ class Changes(unittest.TestCase):
         with self.assertRaises(ValueError):
             fc.toggle_visibility({}, row(editable=False))
 
-    def test_unpin_is_local_and_reversible(self):
-        from eomtools import vm_profile
-        current = [row(), row(2)]
-        profile = vm_profile.normalize({})
-        fc.pin(profile, current[0], False)
-        reloaded = vm_profile.normalize(profile)
-        self.assertEqual(fc.quick_rows(current, reloaded, False), current[1:])
-        self.assertEqual(fc.quick_rows(current, reloaded, True), current)
-        self.assertEqual(current, [row(), row(2)])
-        fc.pin(reloaded, current[0], True)
-        self.assertEqual(fc.quick_rows(current, reloaded, False), current)
+    def test_trash_on_new_row_cancels_only_its_addition(self):
+        changes = {}
+        fc.stage(changes,row(),'transparency',10)
+        fc.add(changes,dict(name='Другой',color=[1,2,3],transparency=0,scope='own'))
+        fc.toggle_remove(changes,fc.rows([row()],changes)[1])
+        self.assertEqual(list(changes),[1])
+        self.assertEqual(changes[1]['after']['transparency'],10)
+
+    def test_edit_hidden_filter_keeps_it_hidden(self):
+        changes = {}
+        original = row(visible=False)
+        fc.stage(changes, original, 'color', [6,7,8])
+        fc.stage(changes, fc.rows([original],changes)[0], 'transparency', 35)
+        self.assertEqual(fc.rows([original],changes), [row(visible=False,color=[6,7,8],transparency=35)])
 
     def test_edit_opacity_enables_paused_filter_without_hiding(self):
         for visible in (True, False):
@@ -175,6 +178,93 @@ def functions(file, names, **env):
     return env
 
 
+class ProfileDifferences(unittest.TestCase):
+    def setUp(self):
+        self.info = dict(title='А-ЭОМ', own=['2_КНК','Зона'], links=[
+            dict(title='Б-ЭОМ', worksets=['2_КНК']), dict(title='В-СС', worksets=['2_КНК'])])
+        self.colors = dict(split=True, items=[
+            dict(name='Зона',enabled=True,color=[231,76,60],transparency=55),
+            dict(name='2_КНК',enabled=False,color=[121,85,72],transparency=0)],
+            rows={'2_КНК':dict(mode='custom',cells={
+                'а-эом':[128,128,192], 'б-эом':[255,0,128], 'в-сс':[128,64,0]})})
+        self.rows = [row(1,legacy_scope='own',transparency=0),
+                     row(2,legacy_scope='link'),row(3,name='Зона',transparency=30)]
+
+    def compare(self):
+        return fc.profile_differences(self.info,self.colors,self.rows)
+
+    def test_view_defaults_are_local_and_never_overwrite_an_explicit_profile(self):
+        from eomtools import vm_scheme
+        saved = vm_scheme.normalize(self.colors)
+        rows = [dict(r,scope='own') for r in self.rows]
+        rows.extend([row(4,name='Новый',scope='own',transparency=37),
+                     row(5,name='Общий',scope='own'),row(6,name='Общий',scope='link',color=[1,2,3])])
+        view = vm_scheme.view_defaults(saved,rows)
+        lookup = {i['name']:i for i in view['items']}
+        self.assertEqual(lookup['Новый']['transparency'],37)
+        self.assertEqual(lookup['Новый']['color'],[52,152,219])
+        self.assertNotIn('Общий',lookup)
+        self.assertEqual(lookup['Зона']['color'],[231,76,60])
+        self.assertEqual(len(saved['items']),2)
+        self.assertEqual(vm_scheme.edited_profile(saved,view,view), saved)
+        from copy import deepcopy
+        edited = deepcopy(view)
+        next(i for i in edited['items'] if i['name']=='Новый')['color']=[12,34,56]
+        self.assertEqual(len(vm_scheme.edited_profile(saved,view,edited)['items']),3)
+
+    def test_existing_filters_use_scoped_colors_and_detect_link_conflict(self):
+        diff, conflicts = self.compare()
+        self.assertEqual(set(diff), {1,3})
+        self.assertEqual(diff[1]['after']['color'], [128,128,192])
+        self.assertEqual(diff[3]['after']['color'], [231,76,60])
+        self.assertEqual(diff[3]['after']['transparency'],30)
+        self.assertTrue(diff[1]['overlap'])
+        self.assertEqual(set(conflicts), {2})
+        self.assertEqual(self.rows[0]['color'],[52,152,219])
+        fc.validate(self.rows, diff)
+        self.rows = fc.rows(self.rows, diff)
+        self.assertFalse(self.compare()[0])
+
+    def test_same_rgb_different_overlay_opacity_is_not_a_color_conflict(self):
+        target = self.colors['rows']['2_КНК']
+        target['cells']['б-эом'] = target['cells']['в-сс']
+        target['alpha'] = {'б-эом':65,'в-сс':10}
+        diff, conflicts = self.compare()
+        self.assertFalse(conflicts)
+        self.assertEqual(diff[2]['after']['color'],[128,64,0])
+        self.assertEqual(diff[2]['after']['transparency'],55)
+
+    def test_mixed_common_filter_cannot_be_silently_assigned_one_models_color(self):
+        self.rows = [row()]
+        diff, conflicts = self.compare()
+        self.assertEqual(diff,{})
+        self.assertEqual(set(conflicts),{1})
+
+    def test_inactive_or_unspecified_targets_never_turn_on_or_create_filters(self):
+        self.colors['rows']['2_КНК']['muted']=['а-эом']
+        self.rows = [self.rows[0], row(4,name='Зона',editable=False),row(5,name='Missing')]
+        self.assertFalse(self.compare()[0])
+        self.rows = [row(3,name='Зона',enabled=False,visible=False)]
+        edit = self.compare()[0][3]
+        self.assertFalse(edit['after']['enabled'])
+        self.assertFalse(edit['after']['visible'])
+
+    def test_apply_all_profile_colors_without_mixing_manual_edits(self):
+        diff, _ = self.compare()
+        manual = {}
+        self.assertEqual(set(fc.to_apply(manual,diff)),{1,3})
+        fc.toggle_remove(manual,self.rows[1])
+        self.assertEqual(fc.to_apply(manual,diff),manual)
+
+    def test_transparency_only_and_stale_duplicates(self):
+        self.rows = [row(3,name='Зона',color=[231,76,60],transparency=30)]
+        self.assertFalse(self.compare()[0])
+        self.rows[0]['color'] = [64,237,33]
+        diff = self.compare()[0]
+        self.assertEqual(diff[3]['after']['transparency'],30)
+        with self.assertRaises(ValueError):
+            fc.validate([dict(self.rows[0],uid='changed')],diff)
+
 class RevitBoundary(unittest.TestCase):
     def setUp(self):
         self.owner = Mock(UniqueId='template', Id=2)
@@ -195,6 +285,86 @@ class RevitBoundary(unittest.TestCase):
 
     def apply(self, key=(10,'v','template')):
         self.env['apply_changes'](self.ui, key, self.changes, True, self.confirm)
+
+    def test_workset_numeric_equality_requires_matching_name_and_workset_parameter(self):
+        rule = SimpleNamespace(GetRuleParameter=lambda:-1002053, RuleValue=1942,
+                               GetType=lambda:SimpleNamespace(Name='FilterIntegerRule'),
+                               GetEvaluator=lambda:SimpleNamespace(GetType=lambda:SimpleNamespace(Name='FilterNumericEquals')))
+        filt = SimpleNamespace(Inverted=False,GetRules=lambda:[rule])
+        f = SimpleNamespace(Name='prefix_Зона',GetElementFilter=lambda:filt)
+        table = SimpleNamespace(GetWorkset=lambda wid:SimpleNamespace(Name='Зона') if wid==1942 else None)
+        doc = SimpleNamespace(GetWorksetTable=lambda:table)
+        match = functions('vm_colors.py',['_rule_name'],ElementParameterFilter=SimpleNamespace,
+                          BuiltInParameter=SimpleNamespace(ELEM_PARTITION_PARAM=-1002053),_id_value=int,
+                          WorksetId=int,_definition_names=lambda n:['prefix_'+n])['_rule_name']
+        self.assertEqual(match(doc,f),'Зона')
+        f.Name = 'prefix_Другой'
+        self.assertIsNone(match(doc,f))
+        f.Name = 'prefix_Зона'
+        rule.GetRuleParameter = lambda: -1
+        self.assertIsNone(match(doc,f))
+
+    def test_apply_rechecks_model_scope_before_profile_write(self):
+        info = dict(title='А-ЭОМ',own=['2_КНК'],links=[])
+        colors = dict(split=True,items=[],rows={
+            '2_КНК':dict(mode='custom',cells={'а-эом':[10,20,30],'б-сс':[30,20,10]})})
+        edits, _ = fc.profile_differences(info, colors, [row()])
+        self.env['scan'] = lambda doc: dict(info,links=[dict(title='Б-СС',worksets=['2_КНК'])])
+        with self.assertRaises(ValueError):
+            self.env['apply_changes'](self.ui,(10,'v','template'), edits,True,self.confirm,colors)
+        self.vm._run.assert_not_called()
+        self.env['scan'] = lambda doc: info
+        self.env['Color'] = lambda *rgb: rgb
+        settings = self.owner.GetFilterOverrides.return_value
+        settings.SurfaceForegroundPatternId = 70
+        self.env['_id_value'] = int
+        self.env['apply_changes'](self.ui,(10,'v','template'), edits,True,self.confirm,colors)
+        self.owner.SetFilterOverrides.assert_called_once()
+
+    def test_detach_never_deletes_definition_or_writes_other_changes_on_row(self):
+        self.changes = {1:dict(before=row(), after=row(transparency=20), remove=True)}
+        self.apply()
+        self.confirm.assert_called_once()
+        self.assertEqual(self.owner.method_calls, [unittest.mock.call.RemoveFilter(1)])
+        self.ui.Document.Delete.assert_not_called()
+
+    def test_detach_is_reversible_and_excluded_from_visibility_only(self):
+        changes = {}
+        fc.toggle_visibility(changes, row())
+        hidden = fc.rows([row()], changes)[0]
+        fc.toggle_remove(changes, hidden)
+        self.assertFalse(fc.only_visibility(changes))
+        self.assertEqual(len(changes), 1)
+        with self.assertRaises(ValueError):
+            fc.validate([row(uid='replaced')], changes)
+        fc.toggle_remove(changes, hidden)
+        self.assertEqual(list(fc.only_visibility(changes)), [1])
+        fc.toggle_visibility(changes, hidden)
+        self.assertEqual(changes, {})
+        fc.toggle_remove(changes, row())
+        fc.toggle_remove(changes, row())
+        self.assertEqual(changes, {})
+        with self.assertRaises(ValueError):
+            fc.toggle_remove({}, row(editable=False))
+
+    def test_trash_on_view_without_template_only_detaches_from_view(self):
+        self.vm.targets.return_value = {'filters':dict(controlled=False,template=None,uses=0)}
+        self.changes = {}
+        fc.toggle_remove(self.changes,row())
+        self.env['apply_changes'](self.ui,(10,'v','v'),self.changes,False,self.confirm)
+        self.ui.ActiveView.RemoveFilter.assert_called_once_with(1)
+        self.confirm.assert_not_called()
+        self.owner.RemoveFilter.assert_not_called()
+        self.ui.Document.Delete.assert_not_called()
+
+    def test_detach_needs_shared_template_consent_and_same_target(self):
+        self.changes = {1:dict(before=row(), after=row(), remove=True)}
+        with self.assertRaises(ValueError):
+            self.apply((10,'v','other'))
+        self.confirm.return_value = False
+        with self.assertRaises(ValueError):
+            self.apply()
+        self.vm._run.assert_not_called()
 
     def test_hide_with_disabled_paint_keeps_filter_and_uses_visibility(self):
         self.changes = {}
@@ -234,6 +404,38 @@ class RevitBoundary(unittest.TestCase):
         self.assertEqual(original.method_calls, [unittest.mock.call.SetSurfaceTransparency(30)])
         self.owner.SetFilterOverrides.assert_called_once_with(1,original)
         self.owner.SetIsFilterEnabled.assert_not_called()
+
+class PlanLayer(unittest.TestCase):
+    def layer(self, top):
+        vr = Mock()
+        vr.GetLevelId.side_effect = lambda plane: plane
+        vr.GetOffset.side_effect = {'cut':1200/304.8,'top':3700/304.8}.get
+        view = Mock()
+        view.GetViewRange.return_value = vr
+        view.Document.GetElement.side_effect = {'cut':SimpleNamespace(ProjectElevation=-7050/304.8),
+                                                 'top':top}.get
+        db = SimpleNamespace(PlanViewPlane=SimpleNamespace(CutPlane='cut', TopClipPlane='top'))
+        z = functions('vm_dc.py',['plane'], DB=db)['plane'](view)
+        vr.Dispose.assert_called_once()
+        return z
+
+    def test_p1_layer_above_both_tray_runs_inside_range(self):
+        mm = self.layer(SimpleNamespace(ProjectElevation=-7050/304.8))*304.8
+        self.assertGreater(mm, -3400)
+        self.assertLess(mm, -3350)
+
+    def test_unlimited_top_uses_geometry_instead_of_cut_plane(self):
+        seen = []
+        def project(item, element, tr, z, *rest):
+            seen.append(z * 304.8)
+        elem = Mock()
+        elem.WorksetId.IntegerValue = 15
+        elem.get_BoundingBox.return_value.Max.Z = -3400/304.8
+        tr = SimpleNamespace(OfPoint=lambda p:p)
+        draw = functions('vm_dc.py',['draw'],project=project)['draw']
+        draw(SimpleNamespace(faces=[]),elem,tr,1,None,self.layer(None),{15:(1,2)})
+        self.assertGreater(seen[0], -3400)
+        self.assertLess(seen[0], -3390)
 
 class TemporarySurface(unittest.TestCase):
     def test_surface_on_view_only(self):
@@ -282,6 +484,30 @@ class TemporarySurface(unittest.TestCase):
 
 
 class Panel(unittest.TestCase):
+    def test_view_without_template_reads_own_filters_and_ignores_other_prefixes(self):
+        native = SimpleNamespace(Name='3_ВСЕ_РБ_2_КНК',UniqueId='knk')
+        doc = SimpleNamespace(GetElement=lambda i:{1:SimpleNamespace(Name='3_ЭОМ'),2:native}[i])
+        view = SimpleNamespace(GetOrderedFilters=lambda:[1,2],
+            GetFilterOverrides=lambda i:SimpleNamespace(SurfaceForegroundPatternColor=[1,2,3],
+                CutForegroundPatternColor=None,SurfaceForegroundPatternId=42,CutForegroundPatternId=-1,Transparency=35),
+            GetFilterVisibility=lambda i:True, GetIsFilterEnabled=lambda i:True)
+        vm = SimpleNamespace(targets=lambda d,v:dict(filters=dict(controlled=False,template=None)))
+        env = functions('vm_colors.py',['view_filters','_view_owner'],vm_revit=vm,
+            PREFIX='3_ВСЕ_РБ_',_rule_name=lambda d,f:'2_КНК',_rgb=lambda c:c,_id_value=int,
+            parse_filter_name=lambda *args:('2_КНК','own'), _snapshot_rules=lambda f:((1,),(2,)),
+            _definition_names=lambda name:(native.Name,native.Name+'_связь'))
+        rows = env['view_filters'](doc,view,{'2_КНК'})
+        self.assertEqual([(r['uid'],r['color'],r['transparency']) for r in rows],[('knk',[1,2,3],35)])
+        view.GetOrderedFilters=lambda:[1]
+        self.assertEqual(env['view_filters'](doc,view,{'2_КНК'}),[])
+
+    def test_loaded_worksets_before_unavailable_and_host_before_links(self):
+        info = dict(title='А',own=['2_КНК'],links=[dict(title='Б',worksets=['2_КНК'])])
+        rows = [row(3,name='Другой'),row(2,legacy_scope='link'),row(1,legacy_scope='own')]
+        groups = fc.filter_groups(info,rows)
+        self.assertEqual([r['id'] for _,_,group in groups for r in group],[1,2,3])
+        self.assertEqual([r['id'] for r in rows],[3,2,1])
+
     def test_panel_rows(self):
         from eomtools import vm_scheme as scheme
         source = ast.parse((LIB/'eomtools/vm_ui.py').read_text('utf-8-sig'))
@@ -298,6 +524,15 @@ class Panel(unittest.TestCase):
         self.assertEqual(len(env['color_rows'](panel)),8)
         panel.profile['colors'] = scheme.normalize({})
         self.assertEqual(len(env['color_rows'](panel)),8)
+
+    def test_filter_toolbar_cannot_take_horizontal_space_from_list(self):
+        import xml.etree.ElementTree as ET
+        tree = ET.parse(LIB/'eomtools/vm_panel.xaml')
+        name = '{http://schemas.microsoft.com/winfx/2006/xaml}Name'
+        box = next(e for e in tree.iter() if any(x.get(name)=='colors_state_label' for x in e))
+        self.assertTrue(any(x.get(name)=='colors_panel' for x in box[-1].iter()))
+        for child in box[:-1]:
+            self.assertIn(child.get('DockPanel.Dock'),('Top','Bottom'))
 
     def test_named_controls(self):
         import xml.etree.ElementTree as ET

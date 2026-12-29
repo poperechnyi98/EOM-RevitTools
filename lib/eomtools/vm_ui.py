@@ -38,7 +38,7 @@ from System.Windows.Media import Brushes, Color, SolidColorBrush, VisualTreeHelp
 from Microsoft.Win32 import OpenFileDialog, SaveFileDialog
 from Autodesk.Revit.UI import ExternalEventRequest
 
-from eomtools import vm_filter_changes as fc
+from eomtools import vm_filter_changes as fc, vm_color_profile
 from eomtools import vm_ducts
 from eomtools import vm_colors, vm_profile, vm_revit, vm_templates, vm_dc, vm_scheme
 
@@ -152,6 +152,10 @@ def _id_value(eid):
     return eid.IntegerValue if value is None else value
 
 
+def _hex_rgb(color):
+    return u'#{0:02X}{1:02X}{2:02X}'.format(*color) if color else u'без цвета'
+
+
 def _text(value, gray=False):
     """Текст как TextBlock: в подписи кнопки/галочки WPF съедает первый «_»."""
     tb = TextBlock()
@@ -202,13 +206,14 @@ class Controller(object):
              'model_header', 'model_panel', 'annotation_header', 'annotation_panel',
              # цвета
              'colors_apply_button', 'colors_clear_button', 'colors_setup_button',
+             'save_colors_file', 'load_colors_file',
              'colors_take_button', 'colors_add_button', 'colors_undo_button', 'colors_refresh_button',
              'overlay_button', 'overlay_panel', 'color_modes',
              # шаблоны вида
              'tpl_folder_button', 'tpl_folder_label', 'tpl_search_box', 'tpl_model_list',
              'tpl_export_button', 'tpl_export_current_button', 'tpl_library_list',
              'tpl_import_button', 'tpl_open_button', 'tpl_rescan_button',
-             'colors_state_label', 'colors_panel', 'colors_list_button', 'visibility_only_button')
+             'colors_state_label', 'colors_panel', 'colors_columns', 'visibility_only_button')
 
     def __init__(self, host):
         self.host = host
@@ -217,6 +222,7 @@ class Controller(object):
         for name in self.NAMES:
             setattr(self, name, self.root.FindName(name))
         self.tile_style = self.root.FindResource('Tile')
+        self.filter_action_style = self.root.FindResource('FilterAction')
         self.widths = {'ws': TILE_MIN_WIDTH, 'wsx': TILE_MIN_WIDTH, 'cat': TILE_MIN_WIDTH}
         self.wraps = {'ws': [], 'wsx': [], 'cat': []}
         self.profile = vm_profile.load()
@@ -244,7 +250,7 @@ class Controller(object):
             getattr(self, kind + '_on_button').Click += self._kind_handler(kind, True)
             getattr(self, kind + '_off_button').Click += self._kind_handler(kind, False)
         self.color_changes, self.paused_filters = {}, {}
-        self.all_filters = False
+        self.profile_edits, self.profile_conflicts = {}, {}
         self.temporary_filters = False
         self.saved_drafts = {}
         self.duct_percent = None
@@ -252,7 +258,6 @@ class Controller(object):
         self.color_read_error = self.color_error = None
         self.colors_add_button.Click += lambda s, e: self.request('colors_add')
         self.visibility_only_button.Click += lambda s, e: self.request('visibility_only')
-        self.colors_list_button.Click += self.on_color_list
         self.colors_undo_button.Click += self.on_colors_undo
         self.colors_refresh_button.Click += lambda s, e: self.request('refresh')
         self.overlay_button.Click += lambda s, e: self.request('overlay')
@@ -261,6 +266,8 @@ class Controller(object):
         self.colors_clear_button.Click += self.on_colors_clear
         self.colors_setup_button.Click += self.on_colors_setup
         self.colors_take_button.Click += self.on_colors_take
+        self.save_colors_file.Click += lambda s, e: self.request('save_filter_colors')
+        self.load_colors_file.Click += lambda s, e: self.request('load_filter_colors')
         self.templates = []
         self.view_template_id = None
         self.tpl_folder_button.Click += self.on_tpl_folder
@@ -407,6 +414,10 @@ class Controller(object):
                 self.status((u'Скрыт РБ «{0}».' if fc.shown(p['row']) else
                              u'Показан РБ «{0}».').format(p['row']['name']))
                 return
+            if kind in ('save_filter_colors', 'load_filter_colors'):
+                self.refresh(uiapp)
+                self.filter_color_file(kind == 'save_filter_colors')
+                return
             if kind == 'colors_add':
                 self.on_add_colors(None, None)
                 return
@@ -527,7 +538,9 @@ class Controller(object):
 
     def render_header(self):
         overlay_mode = self.tabs.SelectedIndex == 2 and self.color_modes.SelectedIndex == 1
-        local_only = overlay_mode or (self.tabs.SelectedIndex == 2 and self.temporary_filters)
+        local_only = overlay_mode or (self.tabs.SelectedIndex == 2 and
+            (self.temporary_filters or not self.snap or not self.snap['supported']
+             or not self.snap['targets']['filters']['controlled']))
         self.allow_template_box.Visibility = Visibility.Collapsed if local_only else Visibility.Visible
         self.legend_panel.Visibility = Visibility.Collapsed if self.tabs.SelectedIndex == 2 else Visibility.Visible
         s = self.snap
@@ -974,8 +987,9 @@ class Controller(object):
         write = ready and self.can_edit('filters') and not self.color_error
         count = len(self.color_changes)
         restore, available = self.color_switches()
-        self.colors_apply_button.Content = u'Применить ({0})'.format(count)
-        self.colors_apply_button.IsEnabled = bool(write and count)
+        total = count or len(self.profile_edits)
+        self.colors_apply_button.Content = u'Применить ({0})'.format(total)
+        self.colors_apply_button.IsEnabled = bool(write and total)
         separate = len(fc.only_visibility(self.color_changes))
         self.visibility_only_button.Visibility = (Visibility.Visible if 0 < separate < count
                                                    else Visibility.Collapsed)
@@ -985,12 +999,15 @@ class Controller(object):
         self.colors_clear_button.Content = u'Включить обратно' if restore else u'Выключить окраску'
         self.colors_clear_button.IsEnabled = bool(write and available and not count)
         self.colors_clear_button.ToolTip = (u'Вернуть только выключенную этой кнопкой окраску' if restore else
-                                           u'Выключить окраску всех видимых РБ, включая незакреплённые. Элементы останутся видны.')
+                                           u'Выключить окраску всех видимых РБ. Элементы останутся видны.')
         self.colors_add_button.IsEnabled = bool(write)
         self.colors_refresh_button.IsEnabled = not self.busy
         self.colors_panel.IsEnabled = bool(ready and not self.color_error)
-        self.colors_list_button.IsEnabled = not self.busy
         self.colors_take_button.IsEnabled = bool(ready and self.colors_applied and not count)
+        self.save_colors_file.IsEnabled = bool(ready and not count and not self.color_error
+            and any(r['editable'] and r['color'] for r in self.colors_applied))
+        # A profile with no applied filters can still receive a color file.
+        self.load_colors_file.IsEnabled = bool(write and not count)
         self.colors_setup_button.IsEnabled = bool(self.color_info and not self.busy)
         self.overlay_panel.IsEnabled = bool(self.color_info and not self.busy)
         self.overlay_button.IsEnabled = bool(self.overlay_key and not self.busy and
@@ -1006,6 +1023,24 @@ class Controller(object):
                 fc.validate(self.colors_applied, self.color_changes)
             except ValueError as exc:
                 self.color_error = unicode(exc)
+        self.profile_edits, self.profile_conflicts = {}, {}
+        if self.color_info and self.colors_applied and not self.color_error:
+            self.profile_edits, self.profile_conflicts = fc.profile_differences(
+                self.color_info, self.profile['colors'], self.colors_applied)
+        tip = u'Применить ручные правки' if self.color_changes else u'Цвета совпадают с профилем.'
+        if self.profile_edits and not self.color_changes:
+            lines = [u'Цвета из профиля. Прозрачность и видимость сохранятся.']
+            for edit in self.profile_edits.values():
+                before, after = edit['before'], edit['after']
+                lines.append(u'{0}   {1} → {2}'.format(before['filter'], _hex_rgb(before['color']),
+                                                       _hex_rgb(after['color'])))
+            tip = u'\n'.join(lines)
+        if self.profile_conflicts:
+            if not self.profile_edits and not self.color_changes:
+                tip = u'Нет однозначной замены.'
+            tip += u'\nРазные цвета по моделям. Пропущены фильтры\n' + u'\n'.join(
+                r['filter'] for r in self.profile_conflicts.values())
+        self.colors_apply_button.ToolTip = tip
         note = self.color_error
         if not note and not self.color_target:
             note = u'Откройте план, разрез, фасад или 3D-вид.'
@@ -1027,31 +1062,28 @@ class Controller(object):
             note += u'\nКороба СС · прозрачность Revit {0}%'.format(self.duct_percent)
         if self.color_changes and not self.color_error:
             note += u'\nНе применено правок — {0}.'.format(len(self.color_changes))
-        self.colors_state_label.Text = note
+        elif self.profile_edits:
+            note += u'\nЦвета из профиля → ' + u', '.join(
+                e['before']['name'] for e in list(self.profile_edits.values())[:3])
+            if len(self.profile_edits) > 3:
+                note += u' и ещё {0}'.format(len(self.profile_edits)-3)
+        if self.profile_conflicts:
+            names = sorted(r['filter'][len(vm_colors.PREFIX):] for r in self.profile_conflicts.values())
+            label = names[0] if len(names) == 1 else u'{0} и ещё {1}'.format(names[0], len(names)-1)
+            note += u'\n{0} · разные цвета по моделям. Сохранён цвет Revit.'.format(label)
         rows = self.color_rows() if not self.color_error else self.colors_applied or []
-        quick = fc.quick_rows(rows, self.profile, False)
-        self.colors_list_button.Visibility = (Visibility.Visible if self.all_filters or
-                                              len(quick) < len(rows) else Visibility.Collapsed)
-        self.colors_list_button.ToolTip = (u'Оставить только закреплённые РБ' if self.all_filters else
-                                           u'Показать все фильтры, чтобы вернуть РБ на быструю панель')
-        self.colors_list_button.Content = (u'Быстрая панель' if self.all_filters else
-                                           u'Все РБ ({0})'.format(len(rows)))
-        if not self.all_filters:
-            rows = quick
-        if not rows and self.colors_applied:
-            panel.Children.Add(_text(u'Нет закреплённых РБ. Откройте «Все РБ».', gray=True))
-        elif not rows and self.color_target and not self.color_error:
-            panel.Children.Add(_text(u'На виде пока нет фильтров окраски РБ.', gray=True))
-        groups, order = {}, []
-        for row in rows:
-            models = fc.sources(self.color_info, row)
-            key = ('uid' not in row, models)
-            if key not in groups:
-                order.append(key)
-                groups[key] = []
-            groups[key].append(row)
-        for adding, models in sorted(order, key=lambda k: k[0]):
-            part = groups[(adding, models)]
+        self.colors_state_label.Text = note
+        self.colors_columns.Visibility = Visibility.Visible if rows else Visibility.Collapsed
+        self.colors_take_button.Visibility = Visibility.Visible if self.colors_applied else Visibility.Collapsed
+        if not rows and self.color_target and not self.color_error:
+            source = u'В шаблоне' if target['controlled'] and not self.temporary_filters else u'На виде'
+            empty = _text(source + u' нет фильтров РБ.', gray=True)
+            empty.Margin = Thickness(2, 6, 2, 0)
+            empty.ToolTip = u'Здесь отображаются фильтры с префиксом 3_ВСЕ_РБ_.'
+            empty.TextWrapping = TextWrapping.Wrap
+            empty.TextTrimming = getattr(TextTrimming, 'None')
+            panel.Children.Add(empty)
+        for adding, models, part in fc.filter_groups(self.color_info, rows):
             names = [vm_color_editor._short_title(title) for title in models]
             if not names:
                 title = u'РБ нет в загруженных моделях'
@@ -1135,19 +1167,8 @@ class Controller(object):
         fc.stage(self.color_changes, row, field, value)
         self.render_colors()
 
-    def on_color_list(self, sender, args):
-        self.all_filters = not self.all_filters
-        self.render_colors()
-
-    def on_filter_check(self, sender, args):
-        row = sender.Tag
-        if 'uid' not in row:
-            self.color_changes.pop(row['id'], None)
-        else:
-            old = self.profile.get('unpinned_filters', [])
-            fc.pin(self.profile, row, bool(sender.IsChecked))
-            if not self.save_profile():
-                self.profile['unpinned_filters'] = old
+    def on_filter_remove(self, sender, args):
+        fc.toggle_remove(self.color_changes, sender.Tag)
         self.render_colors()
 
     def on_filter_tile(self, sender, args):
@@ -1160,9 +1181,13 @@ class Controller(object):
             self.request('visibility_now', row=row)
 
     def apply_filters(self, uidoc, bulk):
-        restore, changes = self.color_switches(prepare=True) if bulk else (False, dict(self.color_changes))
+        if bulk:
+            restore, changes = self.color_switches(prepare=True)
+        else:
+            changes = fc.to_apply(self.color_changes, self.profile_edits)
         count = vm_colors.apply_changes(uidoc, self.color_target, changes,
-                                        self.profile['allow_template'], self.confirm_filter_template)
+                                        self.profile['allow_template'], self.confirm_filter_template,
+                                        self.profile['colors'])
         if bulk:
             paused = self.paused_filters.setdefault(self.color_target[::2], {})
             for key, change in changes.items():
@@ -1173,6 +1198,10 @@ class Controller(object):
         else:
             self.color_changes.clear()
         self.refresh(self.uiapp)
+        removed = sum(1 for c in changes.values() if c.get('remove'))
+        if removed:
+            self.status(u'Снято фильтров — {0}. Остальных правок — {1}.'.format(removed, count - removed))
+            return
         hidden = sum(1 for c in changes.values() if c['before'] and
                      fc.shown(c['before']) and not fc.shown(c['after']))
         shown = sum(1 for c in changes.values() if c['before'] and
@@ -1182,7 +1211,7 @@ class Controller(object):
 
     def on_add_colors(self, sender, args):
         info = self.color_info
-        mat = vm_matrix.Matrix(info, self.profile['colors'], PALETTE)
+        mat = vm_matrix.Matrix(info, self.view_colors(), PALETTE)
         used = set(r['name'] for r in self.color_rows() if r['editable'])
         groups = fc.picker_groups(info, used)
         chosen = WorksetPicker(groups, self.uiapp.MainWindowHandle).show()
@@ -1275,6 +1304,7 @@ class Controller(object):
             if index == 2:
                 col.MinWidth, col.MaxWidth = 48, 78
             grid.ColumnDefinitions.Add(col)
+        removing = False
         caption = vm_profile.short_workset_name(row['name'], self.profile['workset_names'])
         if 'members' in row:
             tile = self.model_summary(row)
@@ -1285,10 +1315,20 @@ class Controller(object):
             tile = self.color_tile(caption, on, tip, row, self.on_color_tile)
         else:
             current = 'uid' in row
+            if row.get('legacy_scope') == 'own':
+                caption += u' · основная'
+            elif row.get('legacy_scope') == 'link':
+                caption += u' · связь'
+            action_col = ColumnDefinition()
+            action_col.Width = GridLength(28)
+            grid.ColumnDefinitions.Add(action_col)
+            removing = bool(self.color_changes.get(row['id'], {}).get('remove'))
             on, pending = fc.display_state(row, self.color_changes)
             writable = row['editable'] and not self.snap['blocked']['filters']
             if not row['editable']:
                 caption += u' · другое правило'
+            elif removing:
+                on = fc.shown(self.color_changes[row['id']]['before'])
             elif pending is not None:
                 caption += u' · к показу' if pending else u' · к скрытию'
             elif not row['enabled']:
@@ -1304,22 +1344,33 @@ class Controller(object):
             if not current:
                 tip = u'После добавления нажмите на название, чтобы скрыть элементы.'
             button = self.color_tile(caption, on, tip, row, self.on_filter_tile)
-            button.IsEnabled = bool(writable and current)
-            pin = CheckBox()
-            pin.Tag = row
-            pin.VerticalAlignment = VerticalAlignment.Center
-            pin.Margin = Thickness(3, 0, 6, 0)
-            pin.IsChecked = row.get('uid') not in self.profile.get('unpinned_filters', [])
-            pin.ToolTip = (u'Убрать с быстрой панели' if pin.IsChecked else u'Закрепить на быстрой панели')
-            if not current:
-                pin.ToolTip = u'Отменить добавление РБ'
-            elif row['id'] in self.color_changes:
-                pin.IsEnabled = False
-                pin.ToolTip = u'Сначала примените или отмените правки'
-            pin.Click += self.on_filter_check
-            tile = DockPanel()
-            tile.Children.Add(pin)
-            tile.Children.Add(button)
+            button.IsEnabled = bool(writable and current and not removing)
+            if row['editable']:
+                owner = (u'с шаблона' if self.snap['targets']['filters']['controlled']
+                         else u'с вида')
+                hint = (u'Отменить снятие фильтра' if removing else
+                        u'Снять фильтр {0} после «Применить». Сам фильтр останется в проекте.'.format(owner))
+                if not current:
+                    hint = u'Отменить добавление РБ'
+                action = _icon_button(u'\uE7A7' if removing else u'\uE74D',
+                                      hint + u'\n' + row.get('filter', row['name']), self.on_filter_remove,
+                                      self.filter_action_style)
+                action.Tag = row
+                action.IsEnabled = bool(writable or removing or not current)
+                Grid.SetColumn(action, 4)
+                grid.Children.Add(action)
+            tile = button
+        if removing:
+            marker = _text(u'К снятию')
+            marker.Foreground = _brush('#A33724')
+            marker.HorizontalAlignment = HorizontalAlignment.Center
+            marker.VerticalAlignment = VerticalAlignment.Center
+            marker.ToolTip = row['filter']
+            Grid.SetColumn(marker, 1)
+            Grid.SetColumnSpan(marker, 3)
+            grid.Children.Add(tile)
+            grid.Children.Add(marker)
+            return grid
         color = row['color'] or [200, 200, 200]
         swatch = Button()
         swatch.Style = self.tile_style
@@ -1350,7 +1401,7 @@ class Controller(object):
                               else u'Прозрачность подсветки. Геометрия не меняется.')
         else:
             slider.ToolTip = u'Прозрачность поверхностей по фильтру Revit'
-            swatch.IsEnabled = slider.IsEnabled = bool(writable and on and pending is None)
+            swatch.IsEnabled = slider.IsEnabled = bool(writable and pending is None)
             if not row['enabled']:
                 slider.ToolTip += u'. Изменение включит фильтр.'
                 swatch.ToolTip += u'. Изменение включит фильтр.'
@@ -1454,6 +1505,44 @@ class Controller(object):
             return
         self.stage_color(row, 'transparency', value)
 
+    def filter_color_file(self, save):
+        if self.color_error or self.colors_applied is None or self.color_changes:
+            raise ValueError(u'Сначала примените или отмените правки цветов.')
+        dlg = SaveFileDialog() if save else OpenFileDialog()
+        dlg.Title = u'Сохранить цвета РБ' if save else u'Загрузить цвета РБ'
+        dlg.Filter = u'Цвета View Manager (*.colors.json)|*.colors.json'
+        dlg.DefaultExt = '.colors.json'
+        if save:
+            dlg.FileName = u'Цвета РБ.colors.json'
+        if dlg.ShowDialog() != True:
+            return
+        if save:
+            data = vm_color_profile.export_profile(self.colors_applied)
+            if not data['filter_colors']:
+                raise ValueError(u'На виде нет цветов РБ для сохранения.')
+            vm_color_profile.write_file(dlg.FileName, data)
+            self.status(u'Сохранено цветов РБ — {0}.'.format(len(data['filter_colors'])))
+        else:
+            self.load_filter_colors(vm_color_profile.read_file(dlg.FileName))
+
+    def load_filter_colors(self, data):
+        if self.color_changes or not self.color_target or self.colors_applied is None:
+            raise ValueError(u'Проверьте вид и завершите текущие правки цветов.')
+        edits, skipped = fc.transfer_colors(data['filter_colors'], self.colors_applied,
+                                             vm_colors._catalog(self.doc))
+        fc.validate(self.colors_applied, edits)
+        self.color_changes = edits
+        self.render_colors()
+        added = sum(1 for e in edits.values() if e['before'] is None)
+        if edits:
+            note = u'Добавить фильтров — {0}, обновить — {1}. Нажмите «Применить».'.format(
+                added, len(edits) - added)
+        else:
+            note = u'В файле нет изменений для этого вида.'
+        if skipped:
+            note += u' Не найдено подходящих фильтров — {0}.'.format(len(skipped))
+        self.status(note)
+
     def on_colors_take(self, sender, args):
         rows = [r for r in self.colors_applied or [] if r['editable'] and r['color'] and r['visible']]
         if not rows:
@@ -1480,17 +1569,22 @@ class Controller(object):
     def on_colors_setup(self, sender, args):
         self.request('colors_setup')
 
+    def view_colors(self):
+        return vm_scheme.view_defaults(self.profile['colors'], self.colors_applied or [])
+
     def edit_colors(self):
         info = self.color_info
         if not info or (not info['own'] and not info['links']):
             self.status(u'Откройте модель с рабочими наборами или связями.')
             return
-        editor = vm_color_editor.ColorEditor(info, self.profile['colors'], self.uiapp.MainWindowHandle,
+        initial = self.view_colors()
+        editor = vm_color_editor.ColorEditor(info, initial, self.uiapp.MainWindowHandle,
                                              self.overlay_key not in self.paused_views)
         result = editor.show()
         if result is None:
             return
         old = self.profile['colors']
+        result = vm_scheme.edited_profile(old, initial, result)
         self.profile['colors'] = result
         if not self.save_profile():
             self.profile['colors'] = old
@@ -1528,7 +1622,9 @@ class Controller(object):
         lines = []
         for change in changes.values():
             before, after = change['before'], change['after']
-            if before is None:
+            if change.get('remove'):
+                action = u'снять с шаблона, сохранить в проекте'
+            elif before is None:
                 action = u'добавить'
             else:
                 edits = []
@@ -1537,13 +1633,18 @@ class Controller(object):
                 if fc.shown(before) != fc.shown(after):
                     edits.append(u'показать элементы' if fc.shown(after) else u'скрыть элементы')
                 if before['color'] != after['color']:
-                    edits.append(u'цвет')
+                    edits.append(u'{0} → {1}'.format(_hex_rgb(before['color']), _hex_rgb(after['color'])))
+                    if change.get('overlap'):
+                        edits.append(u'может затронуть одноимённый РБ в связях')
                 if before['transparency'] != after['transparency']:
                     edits.append(u'прозрачность')
                 action = u', '.join(edits)
             lines.append(u'{0} — {1}'.format(after.get('filter', after['name']), action))
         text = u'Изменить шаблон «{0}»?\nЗатронуто видов: {1}. Фильтров: {2}.\n\n'.format(
             name, count, len(lines))
+        removed = sum(1 for c in changes.values() if c.get('remove'))
+        if removed:
+            text += u'Будет снято фильтров — {0}. Их настройки в шаблоне будут потеряны.\n\n'.format(removed)
         text += u'\n'.join(sorted(lines)[:12])
         if len(lines) > 12:
             text += u'\n… ещё {0}'.format(len(lines)-12)

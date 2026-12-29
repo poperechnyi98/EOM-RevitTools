@@ -178,6 +178,33 @@ def profile_rows(rows):
     return [r for r in unique if r['name'] not in conflicts], sorted(conflicts)
 
 
+def view_defaults(colors, rows):
+    # View-local seed for the editor. Never flatten distinct host/link styles.
+    known = set(it['name'] for it in colors['items']) | set(colors.get('rows', {}))
+    candidates = {}
+    for row in rows:
+        if row['editable'] and row['name'] not in known and row['color']:
+            item = dict((k, row[k]) for k in ('name','color','transparency','scope','enabled'))
+            items = candidates.setdefault(row['name'], [])
+            items.append(item)
+    result = deepcopy(colors)
+    for name in sorted(candidates):
+        items = candidates[name]
+        if all(all(it[k] == items[0][k] for k in ('color','transparency','enabled'))
+               for it in items):
+            result['items'].append(deepcopy(items[0]))
+    return result
+
+
+def edited_profile(saved, initial, edited):
+    # Merely opening and saving the editor must not copy this view into other views.
+    known = set(it['name'] for it in saved['items'])
+    seeds = dict((it['name'], it) for it in initial['items'] if it['name'] not in known)
+    keep = [it for it in edited['items'] if it != seeds.get(it['name'])
+            or it['name'] in edited.get('rows', {})]
+    return dict(edited, items=keep)
+
+
 def take(colors, rows):
     names = set(r['name'] for r in rows)
     keep = [it for it in colors['items'] if it['name'] not in names]

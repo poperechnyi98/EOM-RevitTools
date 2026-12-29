@@ -210,7 +210,7 @@ class ColorSaveTest(unittest.TestCase):
         tree = ast.parse(source)
         controller = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'Controller')
         tree.body = [node for node in controller.body if isinstance(node, ast.FunctionDef) and
-                     node.name == 'edit_colors']
+                     node.name in ('edit_colors','view_colors')]
         self.editor = Mock()
         self.editor.preview_box.IsChecked = True
         self.new = m.normalize(dict(split=True, auto=False, items=[item(K)],
@@ -222,6 +222,8 @@ class ColorSaveTest(unittest.TestCase):
         exec(compile(tree, 'vm_ui.py', 'exec'), self.env)
         self.c = Mock(profile={'colors': m.normalize({})}, paused_views=set(), overlay_key=1,
                       color_info=dict(title=A, own=[K], links=[]))
+        self.c.colors_applied = []
+        self.c.view_colors.side_effect = lambda: self.env['view_colors'](self.c)
         self.uidoc = self.c.uiapp.ActiveUIDocument
 
     def test_save_shows_colors_even_with_auto_update_off(self):

@@ -80,6 +80,8 @@ def normalize(data):
     """Привести загруженный JSON к ожидаемому виду; лишнее отбросить."""
     if not isinstance(data, dict):
         raise ValueError(u'Файл не похож на профиль View Manager.')
+    if data.get('format') == 'ViewManager.Colors':
+        raise ValueError(u'Это файл цветов. Откройте «Цвета» → «Загрузить цвета».')
     result = default()
     result['allow_template'] = bool(data.get('allow_template', False))
     # В старых профилях кнопки и разделы были независимы. Если кнопки

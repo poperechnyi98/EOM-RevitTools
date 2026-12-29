@@ -261,9 +261,9 @@ class Overlay(unittest.TestCase):
         self.view.Id, self.view.ViewTemplateId = ident(501), ident(-1)
         self.view.GetFilters = lambda: []
         self.view.GenLevel = Obj(Id=ident(502), ProjectElevation=0)
-        self.view.GetViewRange = lambda: Obj(GetLevelId=lambda _: ident(-1),
+        self.view.GetViewRange = lambda: Obj(GetLevelId=lambda _: ident(502),
                                             GetOffset=lambda _: 10, Dispose=lambda: None)
-        db.PlanViewPlane = Obj(CutPlane=1)
+        db.PlanViewPlane = Obj(CutPlane=1, TopClipPlane=2)
         db.ViewDetailLevel = Obj(Medium=1, Fine=2)
         levels = []
         def options():
@@ -293,7 +293,7 @@ class Overlay(unittest.TestCase):
                    ViewSpecific=False, Category=Obj(CategoryType=1, Id=ident(51)),
                    Location=db.LocationCurve(Curve=db.Line(GetEndPoint=lambda i: db.XYZ(i, 0, 0))),
                    get_Parameter=lambda p: Obj(AsDouble=lambda: 1))
-        self.doc.GetElement = lambda eid: tray if eid.Value == 8 else None
+        self.doc.GetElement = lambda eid: {8:tray, 502:self.view.GenLevel}.get(eid.Value)
         linked = Obj(Title='А.СС.rvt', IsWorkshared=True, GetElement=self.doc.GetElement)
         links = [db.RevitLinkInstance(Id=ident(n), GetTypeId=lambda: ident(100),
                  GetLinkDocument=lambda: linked, GetTotalTransform=lambda k=n: transform(k))
@@ -314,6 +314,8 @@ class Overlay(unittest.TestCase):
         self.assertIsNone(self.dc.current())
         self.assertEqual(scene.count, 3)
         before = scene.snapshot
+        for p in before.parts:
+            self.assertTrue(9.9 < p.faces[0][0][0].Z < 10)
         self.assertEqual([p.faces[0][0][0].X for p in before.parts], [0, 10, 20])
         self.assertEqual([p.faces[0][1] for p in before.parts],
                          [(1, 2, 3, 102), (9, 8, 7, 0), (9, 8, 7, 0)])

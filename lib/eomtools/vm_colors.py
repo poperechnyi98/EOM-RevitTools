@@ -10,7 +10,7 @@ from Autodesk.Revit.DB import (
     BuiltInParameter, Color, ElementId, ElementParameterFilter, FilteredElementCollector,
     FilteredWorksetCollector, FillPatternElement, FilterRule, OverrideGraphicSettings,
     ParameterFilterElement, ParameterFilterRuleFactory,
-    ParameterFilterUtilities, RevitLinkInstance, WorksetKind)
+    ParameterFilterUtilities, RevitLinkInstance, WorksetId, WorksetKind)
 from System.Collections.Generic import List
 
 from eomtools import vm_revit, vm_scheme, vm_dc, vm_filter_changes as fc
@@ -179,11 +179,20 @@ def _rule_name(doc, f):
                     break
         if len(parts) == 1:
             rule = parts[0]
-            if (_id_value(rule.GetRuleParameter()) == int(BuiltInParameter.ELEM_PARTITION_PARAM)
-                    and rule.GetEvaluator().GetType().Name == 'FilterStringEquals'):
+            if _id_value(rule.GetRuleParameter()) != int(BuiltInParameter.ELEM_PARTITION_PARAM):
+                return None
+            evaluator = rule.GetEvaluator().GetType().Name
+            if evaluator == 'FilterStringEquals':
                 name = rule.RuleString
-                if f.Name in _definition_names(name):
-                    return name
+            elif evaluator == 'FilterNumericEquals' and rule.GetType().Name == 'FilterIntegerRule':
+                ws = doc.GetWorksetTable().GetWorkset(WorksetId(rule.RuleValue))
+                if not ws:
+                    return None
+                name = ws.Name
+            else:
+                return None
+            if f.Name in _definition_names(name):
+                return name
     except Exception:
         pass  # Non-parameter, inverted or unsupported definition: read only.
     return None
@@ -295,6 +304,46 @@ def _write_existing(owner, before, after):
         owner.SetFilterVisibility(fid, after['visible'])
 
 
+def _catalog(doc):
+    catalog = {}
+    for f in FilteredElementCollector(doc).OfClass(ParameterFilterElement):
+        if not f.Name.startswith(PREFIX):
+            continue
+        name = _rule_name(doc, f)
+        if not name:
+            continue
+        definition = _snapshot_rules(f)
+        scope = ('link' if f.Name == _definition_names(name)[1] else
+                 'own' if len(definition[1]) > 1 else None)
+        catalog[f.Name] = dict(name=name, filter=f.Name, id=_id_value(f.Id), uid=f.UniqueId,
+                               legacy_scope=scope, definition=definition, editable=True)
+    return catalog
+
+
+def _prepare_import(doc, items):
+    available = _catalog(doc)
+    solid = _solid_fill(doc)
+    if solid is None:
+        raise ViewManagerError(u'Нет сплошной заливки.')
+    matches = []
+    for item in sorted(items, key=lambda r: r['source_order']):
+        found = available.get(item['filter'])
+        if (not found or found['uid'] != item['reference'] or found['name'] != item['name']
+                or found.get('definition') != item['definition']
+                or found.get('legacy_scope') != item.get('legacy_scope')):
+            raise ViewManagerError(u'Изменился фильтр «{0}». Загрузите цвета заново.'.format(item['filter']))
+        matches.append((ElementId(found['id']), item))
+
+    def attach(owner):
+        for fid, item in matches:
+            if owner.IsFilterApplied(fid):
+                raise ViewManagerError(u'Фильтр уже на виде. Загрузите цвета заново.')
+            owner.AddFilter(fid)
+            owner.SetFilterOverrides(fid, _overrides(item, solid))
+            owner.SetIsFilterEnabled(fid, True)
+    return attach
+
+
 def _prepare_new(doc, info, items):
     available = present_names(info)
     by_name = dict((f.Name.lower(), f) for f in FilteredElementCollector(doc).OfClass(ParameterFilterElement))
@@ -341,7 +390,7 @@ def _prepare_new(doc, info, items):
     return attach
 
 
-def apply_changes(uidoc, owner_key, changes, allow_template, confirm):
+def apply_changes(uidoc, owner_key, changes, allow_template, confirm, profile=None):
     if not changes:
         return 0
     doc, view = uidoc.Document, uidoc.ActiveView
@@ -353,16 +402,27 @@ def apply_changes(uidoc, owner_key, changes, allow_template, confirm):
     info = scan(doc)
     current = view_filters(doc, view, set(info['own']))
     fc.validate(current, changes)
+    if any(change.get('profile') for change in changes.values()):
+        fresh, _ = fc.profile_differences(info, profile, current)
+        if any(fresh.get(key) != change for key, change in changes.items()):
+            raise ViewManagerError(u'Состав моделей или профиль изменился. Проверьте отличия заново.')
     added = [c['after'] for c in changes.values() if c['before'] is None]
-    attach = _prepare_new(doc, info, added) if added else None
+    imports = [row for row in added if 'reference' in row]
+    manual = [row for row in added if 'reference' not in row]
+    reuse = _prepare_import(doc, imports) if imports else None
+    attach = _prepare_new(doc, info, manual) if manual else None
     if target['controlled'] and target['uses'] > 1:
         if not confirm(owner.Name, target['uses'], changes):
             raise ViewManagerError(u'Изменение общего шаблона отменено.')
 
     def action():
         for change in changes.values():
-            if change['before'] is not None:
+            if change.get('remove'):
+                owner.RemoveFilter(ElementId(change['before']['id']))
+            elif change['before'] is not None:
                 _write_existing(owner, change['before'], change['after'])
+        if reuse:
+            reuse(owner)
         if attach:
             attach(owner)
     vm_revit._run(doc, u'окраска РБ', action)

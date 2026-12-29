@@ -347,9 +347,13 @@ def strip(a, b, width):
 def plane(view):
     vr = view.GetViewRange()
     try:
-        cut = DB.PlanViewPlane.CutPlane
-        level = view.Document.GetElement(vr.GetLevelId(cut)) or view.GenLevel
-        return level.ProjectElevation + vr.GetOffset(cut) - 0.02
+        # Overhead MEP runs can be well above the cut plane. Keep the 2D
+        # overlay inside the top clip. False means no resolvable upper level.
+        top = DB.PlanViewPlane.TopClipPlane
+        level = view.Document.GetElement(vr.GetLevelId(top))
+        if level is None:
+            return False
+        return level.ProjectElevation + vr.GetOffset(top) - 0.02
     finally:
         vr.Dispose()
 
@@ -427,7 +431,12 @@ def draw(item, element, tr, index, opts, z, colors):
     if z is None:
         spatial(item,element,tr,fill,ink,opts)
     else:
-        project(item,element,tr,z-index*.0002,fill,ink,opts)
+        if z is False:
+            box = element.get_BoundingBox(None)
+            if box is None:
+                return
+            z = tr.OfPoint(box.Max).Z + .02
+        project(item,element,tr,z-min(index*.0002, .01),fill,ink,opts)
         if len(item.faces) > 60000:
             raise ValueError(u'Слишком много геометрии. Ограничьте область плана.')
 
