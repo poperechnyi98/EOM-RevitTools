@@ -13,6 +13,7 @@ from System.Collections.Generic import List
 from pyrevit.api import DB, DirectContext3D as dc, ExternalService as es
 from pyrevit.revit import dc3dserver
 
+from eomtools import vm_ducts
 from eomtools.vm_dc_live import Watcher, UNCHANGED, chunks
 
 try:
@@ -38,13 +39,15 @@ def title(doc):
     return name[:-4] if name.lower().endswith('.rvt') else name
 
 
-def palette(doc, sets, paint):
+def palette(doc, sets, paint, styles=None):
     key = title(doc).strip().lower()
     result = {}
     for workset in sets:
         style = paint(key, workset.Name) if callable(paint) else paint.get((key, workset.Name))
         if workset.IsOpen and style is not None:
             (r, g, b), percent = style
+            if styles is not None:
+                styles[workset.Id.IntegerValue] = (r, g, b, percent)
             alpha = int(percent * 255.0 / 100 + 0.5)
             result[workset.Id.IntegerValue] = (
                 DB.ColorWithTransparency(r, g, b, alpha),
@@ -79,9 +82,22 @@ def check(view):
         raise ValueError(u'Сначала снимите «Подсветку КНК» в EOM Lab.')
 
 
-def prepare(view, paint, auto=True, allow_empty=False):
+def can_reuse(scene, view):
+    if not scene or not scene.auto or scene.error or not scene.matches(view):
+        return False
+    watcher = scene.watcher
+    return (watcher is not None and watcher.started and not watcher.running
+            and not watcher.full and not watcher.ids and getattr(watcher, 'can_restyle', False)
+            and hasattr(scene.snapshot, 'restyle'))
+
+
+def prepare(view, paint, auto=True, allow_empty=False, reuse=False):
     check(view)
-    data = Cache(view, paint if callable(paint) else dict(paint))
+    paint = paint if callable(paint) else dict(paint)
+    scene = current() if reuse and auto else None
+    data = scene.snapshot.restyle(view, paint) if can_reuse(scene, view) else None
+    if data is None:
+        data = Cache(view, paint)
     if not data.count and not allow_empty:
         raise ValueError(u'Нет видимой геометрии выбранных рабочих наборов для подсветки.')
     return Scene(view, data, auto)
@@ -216,6 +232,15 @@ class Piece(object):
                     groups[alpha > 0].append(row)
             self.passes[faces] = groups
         return self.passes[faces][transparent]
+
+    def recolor(self, replacements):
+        # Each workset has its own pair of color objects, even for equal RGB.
+        # Keep published vertices immutable and discard affected GPU buffers.
+        fresh = Piece()
+        fresh.bounds = self.bounds
+        fresh.faces = [(pts, replacements.get(id(c), c)) for pts, c in self.faces]
+        fresh.lines = [(pts, replacements.get(id(c), c)) for pts, c in self.lines]
+        return fresh
 
     def add(self, part):
         if part.bounds is None:
@@ -541,9 +566,18 @@ class Cache(object):
     def __init__(self, view, paint):
         self.paint = paint
         self.host = {}
+        # A real transparent surface must not have a second colored skin.
+        native = None
+        if getattr(view, 'IsTemporaryViewPropertiesModeEnabled', lambda: False)():
+            native = vm_ducts.active(view)
+        self.native_id = native.Id.Value if native else None
+        if native:
+            native_cats = set(c.Value for c in native.GetCategories())
+            native_rule = native.GetElementFilter()
         self.links = []
         self.link_count = 0
         self.local_sets = {}
+        self.palettes = {}
         self.dependencies = set([view.Id.Value, view.ViewTemplateId.Value])
         self.dependencies.update(i.Value for i in view.GetFilters())
         if view.ViewTemplateId.Value != -1:
@@ -570,7 +604,10 @@ class Cache(object):
             if doc is None or not doc.IsWorkshared:
                 continue
             sets = DB.FilteredWorksetCollector(doc).OfKind(DB.WorksetKind.UserWorkset)
-            colors = palette(doc, sets, paint)
+            styles = {}
+            colors = palette(doc, sets, paint, styles)
+            key = link.Id.Value if link is not None else None
+            self.palettes[key] = (title(doc), styles, colors)
             if not colors:
                 continue
             if link is None:
@@ -580,6 +617,9 @@ class Cache(object):
             for eid in visible_ids(view, link, colors):
                 element = doc.GetElement(eid)
                 if not drawable(element, colors):
+                    continue
+                if (native and link is not None and element.Category.Id.Value in native_cats
+                        and native_rule.PassesFilter(element)):
                     continue
                 if spatial_view and element.Category.Id.Value == int(DB.BuiltInCategory.OST_CableTray):
                     key = (link.Id.Value if link is not None else None, eid.Value)
@@ -628,6 +668,53 @@ class Cache(object):
             else:
                 self.bounds.AddPoint(part.bounds.MinimumPoint)
                 self.bounds.AddPoint(part.bounds.MaximumPoint)
+
+    def restyle(self, view, paint):
+        # Only for a quick RGB/opacity edit on a continuously watched scene.
+        # Recheck every instance and workset before sharing any geometry.
+        if getattr(view, 'IsTemporaryViewPropertiesModeEnabled', lambda: False)():
+            native = vm_ducts.active(view)
+            if (native.Id.Value if native else None) != self.native_id:
+                return None
+        elif self.native_id is not None:
+            return None
+        palettes = {}
+        local, linked = {}, {}
+        links = DB.FilteredElementCollector(view.Document, view.Id).OfClass(DB.RevitLinkInstance)
+        for link in [None] + list(links):
+            doc = link.GetLinkDocument() if link is not None else view.Document
+            if doc is None or not doc.IsWorkshared:
+                continue
+            key = link.Id.Value if link is not None else None
+            old = self.palettes.get(key)
+            if old is None or title(doc) != old[0]:
+                return None
+            sets = DB.FilteredWorksetCollector(doc).OfKind(DB.WorksetKind.UserWorkset)
+            styles = {}
+            colors = palette(doc, sets, paint, styles)
+            if set(styles) != set(old[1]):
+                return None
+            replacements = local if link is None else linked
+            for wid, style in styles.items():
+                pair = old[2][wid]
+                if old[1][wid] == style:
+                    colors[wid] = pair
+                else:
+                    for original, new in zip(pair, colors[wid]):
+                        replacements[id(original)] = new
+            palettes[key] = (old[0], styles, colors)
+        if len(palettes) != len(self.palettes):
+            return None
+        fresh = copy(self)
+        fresh.paint, fresh.palettes = paint, palettes
+        if local:
+            fresh.local_sets = palettes[None][2]
+            fresh.host = dict((k, p.recolor(local)) for k, p in self.host.items())
+            fresh.blocks = chunks(fresh.host, {}, fresh.host, Piece.combine)
+        if linked:
+            fresh.links = [p.recolor(linked) for p in self.links]
+        fresh.assemble()
+        return fresh
 
     def full(self, view):
         # Keep the original file/workset pairs while links reload.

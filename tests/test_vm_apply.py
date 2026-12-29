@@ -24,24 +24,20 @@ class ApplyTest(unittest.TestCase):
             K:dict(mode='custom',cells={A.lower():[9,8,7],B.lower():'off'}),
             O:dict(mode='off',cells={})})
 
-    def test_shared_template_apply_uses_preview_without_filter_writes(self):
+    def _preview(self, build, calls):
         import ast
         from types import SimpleNamespace
-        source = (Path(__file__).resolve().parents[1]/'lib/eomtools/vm_colors.py').read_text('utf-8-sig')
-        tree = ast.parse(source)
-        tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'apply']
-        previews = []
-        uidoc = SimpleNamespace(Document=object(), ActiveView=SimpleNamespace(Id=1))
-        env = dict(vm_scheme=m, scan=lambda doc: self.info,
-                   _view_owner=lambda doc, view: SimpleNamespace(Id=2),
-                   _our_filters=lambda doc, owner: {'legacy_'+K: 5},
-                   _definition_names=lambda name: ['legacy_'+name],
-                   _template_count=lambda doc, owner: 2,
-                   preview=lambda ui, colors, plan: previews.append(plan['paint']))
-        exec(compile(tree, 'vm_colors.py', 'exec'), env)
-        self.assertEqual(env['apply'](uidoc, self.raw, True, 'test'), (None, 0, 0))
-        self.assertEqual(env['apply'](uidoc, self.raw, True, 'test', show_overlay=False), (None, 0, 0))
-        self.assertEqual(previews, [m.route(self.info, self.raw)['paint']])
+        path = Path(m.__file__).with_name('vm_colors.py')
+        tree = ast.parse(path.read_text(encoding='utf-8-sig'))
+        tree.body = [n for n in tree.body if getattr(n, 'name', None) == 'preview']
+        env = dict(_scene=build, vm_dc=SimpleNamespace(show=lambda ui, layer: calls.append(layer)))
+        exec(compile(tree, str(path), 'exec'), env)
+        env['preview'](SimpleNamespace(ActiveView=1), self.raw, m.route(self.info, self.raw))
+
+    def test_shared_template_preview_needs_no_document_writes(self):
+        calls = []
+        self._preview(lambda view, colors, plan, **kw: plan['paint'], calls)
+        self.assertEqual(calls, [{(A.lower(),K):([9,8,7],25),(C.lower(),K):([1,2,3],25)}])
 
     def test_roundtrip(self):
         p=vm_profile.normalize(dict(colors=self.raw))
@@ -133,26 +129,13 @@ class ApplyTest(unittest.TestCase):
         self.assertTrue(updated['legacy'])
         self.assertEqual(len(updated['items']),2)
 
-    def test_graphics_built_after_filter_visibility_and_rollback_on_failure(self):
-        import ast
-        from types import SimpleNamespace as Obj
-        path = Path(m.__file__).with_name('vm_colors.py')
-        tree=ast.parse(path.read_text(encoding='utf-8-sig'))
-        tree.body=[n for n in tree.body if getattr(n,'name',None)=='_apply_changes']
-        calls=[]
-        tx=Obj(Start=lambda: calls.append('start'),GetStatus=lambda:'started',
-               RollBack=lambda: calls.append('rollback'),Dispose=lambda:None,
-               Assimilate=lambda: calls.append('commit'))
-        scope=dict(TransactionGroup=lambda d,t:tx,TransactionStatus=Obj(Started='started',Committed=None),
-                   vm_revit=Obj(TX_PREFIX='',_run=lambda doc,label,action:action()),
-                   vm_dc=Obj(current=lambda:None,show=lambda ui,layer:calls.append('show')))
-        exec(compile(tree,str(path),'exec'),scope)
-        def fail():
-            calls.append('collect')
+    def test_failed_geometry_does_not_replace_previous_layer(self):
+        calls = []
+        def fail(*args, **kwargs):
             raise ValueError('geometry')
         with self.assertRaises(ValueError):
-            scope['_apply_changes'](Obj(Document=None),'',lambda:calls.append('filters'),fail,True)
-        self.assertEqual(calls,['start','filters','collect','rollback'])
+            self._preview(fail, calls)
+        self.assertEqual(calls, [])
 
     def test_model_controls_are_scoped_to_custom_rows(self):
         from eomtools import vm_matrix

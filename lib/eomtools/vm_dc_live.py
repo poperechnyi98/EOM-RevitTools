@@ -34,6 +34,7 @@ class Watcher(object):
         self.layer = layer
         self.release = release
         self.running = False
+        self.can_restyle = True
         self.ids = set()
         self.full = False
         self.started = False
@@ -62,6 +63,7 @@ class Watcher(object):
     def stop(self):
         if self.started:
             self.started = False
+            self.can_restyle = False
             try:
                 if self.layer.auto:
                     self.core.DocumentChanged -= self.changed
@@ -79,6 +81,8 @@ class Watcher(object):
             self.layer.error = unicode(exc)
 
     def on_changed(self, sender, args):
+        # Never reuse geometry across edits, even after incremental updates.
+        self.can_restyle = False
         # Only copy ids here. Resolve their final state on Idling, including undo/redo.
         try:
             v = self.layer.target

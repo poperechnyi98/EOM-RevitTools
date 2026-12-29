@@ -75,11 +75,12 @@ def targets(doc, view):
     tval = _id_value(tid)
     uses = sum(1 for v in FilteredElementCollector(doc).OfClass(View)
                if not v.IsTemplate and _id_value(v.ViewTemplateId) == tval)
+    temporary = view.IsTemporaryViewPropertiesModeEnabled() if supported(view) else False
     for scope, param in SCOPES.items():
         info = result[scope]
         info['template'] = template
         info['name'] = template.Name
-        info['controlled'] = _id_value(ElementId(param)) not in free
+        info['controlled'] = not (temporary and scope == 'filters') and _id_value(ElementId(param)) not in free
         info['uses'] = uses
     return result
 

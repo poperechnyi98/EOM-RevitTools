@@ -29,11 +29,11 @@ def _chip(rgb, width=22):
 
 def _short_title(title):
     base = re.sub(u'[.]rvt$', u'', title, flags=re.I)
-    discipline = (re.search(u'(?:^|[-_ .])(ЭОМ|СС)(?:$|[-_ .])', base, re.I) or
-                  re.search(u'(ЭОМ|СС)', base, re.I))
+    discipline = (re.search(u'(?:^|[-_ .])(ЭОМ|СС|ОВиК)(?:$|[-_ .])', base, re.I) or
+                  re.search(u'(ЭОМ|СС|ОВиК)', base, re.I))
     building = re.search(u'(?:^|[-_ ])([КK][0-9]+[А-Яа-яA-Za-z]?(?:[.][0-9]+)*)', base, re.I)
     if discipline and building:
-        return discipline.group(1).upper() + u' ' + building.group(1).upper()
+        return discipline.group(1) + u' ' + building.group(1).upper()
     return base
 
 
@@ -77,6 +77,7 @@ class ColorEditor(object):
         self.split_box.IsChecked = colors.get('split', False)
         self.preview_box.IsChecked = preview_on
         self.auto_box.IsChecked = colors.get('auto', True)
+        self.tabs.SelectedIndex = 1
         self.tabs.SelectionChanged += self.on_tab
         self.sources_list.SelectionChanged += self.render
         self.show_all_box.Click += self.render
@@ -99,20 +100,8 @@ class ColorEditor(object):
         return self.result
 
     def on_ok(self, sender, args):
-        legacy = self.matrix.colors.get('legacy')
-        if legacy:
-            names = sorted(set(item['name'] for item in legacy))
-            message = (u'В прежней схеме цвета основной модели и связей различаются. '
-                       u'За основу взяты настройки основной модели.\n\n{0}\n\n'
-                       u'Сохранить текущие настройки и убрать прежние варианты?').format(
-                           u', '.join(names))
-            answer = MessageBox.Show(self.win, message, u'View Manager', MessageBoxButton.YesNo,
-                                     MessageBoxImage.Warning, MessageBoxResult.No)
-            if answer != MessageBoxResult.Yes:
-                return
         self.result = self.matrix.snapshot()
-        self.result.update(split=bool(self.split_box.IsChecked), auto=bool(self.auto_box.IsChecked),
-                           legacy=[])
+        self.result.update(split=bool(self.split_box.IsChecked), auto=bool(self.auto_box.IsChecked))
         self.win.DialogResult = True
 
     def on_tab(self, sender, args):
@@ -274,10 +263,10 @@ class ColorEditor(object):
             self.matrix_hint.Text = u'Не найдено повторяющихся РБ в доступных моделях ЭОМ и СС.'
             return
         if active:
-            self.matrix_hint.Text = (u'«Общий» берёт цвет с первой вкладки. «Авто» оставляет исходную '
+            self.matrix_hint.Text = (u'«Общий» берёт цвет из «Базовых цветов». «Авто» оставляет исходную '
                                      u'графику. Галочки справа действуют на всю строку.')
         else:
-            self.matrix_hint.Text = (u'Действуют настройки первой вкладки. Для изменения сохранённых '
+            self.matrix_hint.Text = (u'Подсветка по моделям отключена. Для выбора разных '
                                      u'цветов по моделям включите разделение.')
         for name in names:
             label = StackPanel()

@@ -164,6 +164,20 @@ def same_overlay(info, previous, current):
     return a['special'] == b['special'] and a['paint'] == b['paint']
 
 
+def profile_rows(rows):
+    # A legacy profile can store one value per scope and workset.
+    by_key, unique, conflicts = {}, [], set()
+    for row in rows:
+        key = (row['name'], row['scope'])
+        value = (row['color'], row['transparency'])
+        if key not in by_key:
+            by_key[key] = value
+            unique.append(row)
+        elif by_key[key] != value:
+            conflicts.add(row['name'])
+    return [r for r in unique if r['name'] not in conflicts], sorted(conflicts)
+
+
 def take(colors, rows):
     names = set(r['name'] for r in rows)
     keep = [it for it in colors['items'] if it['name'] not in names]

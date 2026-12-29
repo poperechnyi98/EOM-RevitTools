@@ -41,7 +41,7 @@ def default():
     return {'version': VERSION, 'allow_template': False,
             # Один список для кнопок и разделов. Явное назначение важнее маски.
             'groups': default_sections(),
-            'collapsed': [],
+            'collapsed': [], 'unpinned_filters': [],
             'categories': {'model': [], 'annotation': []},
             # как сокращать имена рабочих наборов на плитках (только показ)
             'workset_names': {'rules': []},
@@ -99,6 +99,7 @@ def normalize(data):
             group['hidden'] = bool(g.get('hidden', False))
             result['groups'].append(group)
     result['collapsed'] = _names(data.get('collapsed'))
+    result['unpinned_filters'] = _names(data.get('unpinned_filters'))
     cats = data.get('categories') or {}
     if isinstance(cats, dict):
         result['categories']['model'] = _names(cats.get('model'))

@@ -118,6 +118,27 @@ class Overlay(unittest.TestCase):
             self.dc.prepare(self.view, paint)
         self.assertIs(self.dc.current(), old)
 
+    def test_reuse_requires_an_unchanged_watched_scene_in_the_same_view(self):
+        old = self.scene()
+        self.dc.show(self.ui, old)
+        self.assertFalse(self.dc.can_reuse(old, self.view))  # pre-upgrade layer
+        old.snapshot.restyle = lambda view, paint: old.snapshot
+        self.assertTrue(self.dc.can_reuse(old, self.view))
+        self.assertFalse(self.dc.can_reuse(old, Obj(Id=9, Document=self.doc)))
+        old.error = 'GPU'
+        self.assertFalse(self.dc.can_reuse(old, self.view))
+        old.error = ''
+        old.watcher.full = True
+        self.assertFalse(self.dc.can_reuse(old, self.view))
+        old.watcher.full = False
+        old.watcher.stop()
+        old.watcher.start()
+        self.assertFalse(self.dc.can_reuse(old, self.view))
+        manual = self.scene(False)
+        manual.snapshot.restyle = old.snapshot.restyle
+        self.dc.show(self.ui, manual)
+        self.assertFalse(self.dc.can_reuse(manual, self.view))
+
     def test_return_previous_on_buffer_failure(self):
         old, fresh = self.scene(), self.scene()
         self.dc.show(self.ui, old)
@@ -296,12 +317,52 @@ class Overlay(unittest.TestCase):
         self.assertEqual([p.faces[0][0][0].X for p in before.parts], [0, 10, 20])
         self.assertEqual([p.faces[0][1] for p in before.parts],
                          [(1, 2, 3, 102), (9, 8, 7, 0), (9, 8, 7, 0)])
+        self.dc.show(self.ui, scene)
+        changed = dict(paint)
+        changed['а.сс', YES] = ([1, 2, 3], 40)  # same value as host, distinct worksets
+        first = self.dc.prepare(self.view, changed, reuse=True)
+        self.assertEqual(len(levels), 2)
+        self.assertIs(first.snapshot.parts[0], before.parts[0])
+        self.assertIs(first.snapshot.parts[1].faces[0][0], before.parts[1].faces[0][0])
+        self.assertEqual(first.snapshot.parts[1].faces[0][1], (1, 2, 3, 102))
+        self.assertEqual(before.parts[1].faces[0][1], (9, 8, 7, 0))
+        self.dc.show(self.ui, first)
+        changed['блок.эом', YES] = ([1, 2, 3], 100)
+        fresh = self.dc.prepare(self.view, changed, reuse=True)
+        self.assertEqual(len(levels), 2)
+        self.assertEqual([p.faces[0][1][-1] for p in fresh.snapshot.parts], [255,102,102])
+        self.assertEqual([p.lines[0][1][-1] for p in fresh.snapshot.parts], [255,102,102])
+        self.assertEqual(fresh.snapshot.local_sets[5][0][-1], 255)
+        self.assertIsNot(fresh.snapshot.parts[0].buffers, first.snapshot.parts[0].buffers)
+        self.assertIsNone(first.snapshot.restyle(self.view, {}))
+        self.assertIsNone(first.snapshot.restyle(self.view, {('а.сс', YES): ([1,2,3],0)}))
+        self.core.DocumentChanged.fire(Obj(GetDocument=lambda: self.doc,
+            GetAddedElementIds=lambda: [], GetDeletedElementIds=lambda: [],
+            GetModifiedElementIds=lambda: [ident(30)]))
+        self.assertFalse(self.dc.can_reuse(first, self.view))
+        self.app.Idling.fire()
+        self.assertFalse(self.dc.can_reuse(first, self.view))
         tray.WorksetId = ident(6)
         after = before.update(self.view, {8})
         self.assertEqual(after.parts[0].faces[0][1], (3, 5, 6, 0))
         self.assertIs(after.parts[1], before.parts[1])
         self.assertIs(after.parts[2], before.parts[2])
         self.assertEqual([opt.DetailLevel for opt in levels], [2,2,2])
+        # Native transparency replaces only matching linked surfaces. A duplicate
+        # overlay here would hide the objects behind the ducts again.
+        tray.WorksetId = ident(5)
+        self.view.IsTemporaryViewPropertiesModeEnabled = lambda: True
+        native = Obj(Id=ident(18), GetCategories=lambda:[ident(51)],
+                     GetElementFilter=lambda:Obj(PassesFilter=lambda el: True))
+        with patch.object(self.dc.vm_ducts, 'active', return_value=native):
+            filtered = self.dc.prepare(self.view, paint)
+            self.assertEqual(filtered.count, 1)
+            self.assertEqual(filtered.snapshot.links, [])
+            self.assertEqual(filtered.snapshot.native_id, 18)
+            self.assertEqual(set(filtered.snapshot.host), {8})
+        self.view.IsTemporaryViewPropertiesModeEnabled = lambda: False
+        self.assertIsNone(filtered.snapshot.restyle(self.view, paint))
+        self.assertEqual(self.dc.prepare(self.view, paint).count, 3)
 
 
 if __name__ == '__main__':

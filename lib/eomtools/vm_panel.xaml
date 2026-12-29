@@ -64,6 +64,36 @@
         </Setter.Value>
       </Setter>
     </Style>
+  <Style x:Key="ColorsPrimary" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+    <Setter Property="Background" Value="#2E7D32"/>
+    <Setter Property="BorderBrush" Value="#1B5E20"/>
+    <Setter Property="Foreground" Value="White"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="bd" Background="{TemplateBinding Background}"
+                  BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"
+                  CornerRadius="3" Padding="{TemplateBinding Padding}">
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="bd" Property="Background" Value="#236D29"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="bd" Property="Background" Value="#1B5E20"/>
+            </Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True">
+              <Setter TargetName="bd" Property="BorderBrush" Value="#0A3018"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter TargetName="bd" Property="Opacity" Value="0.5"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
   </Grid.Resources>
   <Grid.RowDefinitions>
     <RowDefinition Height="*"/>
@@ -140,25 +170,66 @@
         </ScrollViewer>
       </DockPanel>
     </TabItem>
-    <TabItem Header="Цвета">
+    <TabItem Header="Цвета" FontSize="12" FontFamily="Segoe UI">
       <DockPanel Margin="2">
-        <DockPanel DockPanel.Dock="Top" Margin="0,2,0,6" LastChildFill="False">
-          <Button x:Name="colors_apply_button" DockPanel.Dock="Left" Content="Применить" Margin="0,0,4,0"
-                  ToolTip="Создать недостающие и обновить существующие фильтры 3_ВСЕ_РБ_… по схеме (другие фильтры не трогает)"/>
-          <Button x:Name="colors_clear_button" DockPanel.Dock="Left" Content="Снять"
-                  ToolTip="Убрать с вида (или шаблона) все фильтры 3_ВСЕ_РБ_…"/>
-          <Button x:Name="colors_take_button" DockPanel.Dock="Left" Content="Взять из вида" Margin="4,0,0,0"
-                  ToolTip="Записать цвета и прозрачность фильтров 3_ВСЕ_РБ_… этого вида в вашу схему"/>
-          <Button x:Name="colors_setup_button" DockPanel.Dock="Right" Padding="6,2"
-                  ToolTip="Настройка: цвета и прозрачность по рабочим наборам">
-            <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE713;" FontSize="14"/>
-          </Button>
-        </DockPanel>
-        <TextBlock x:Name="colors_state_label" DockPanel.Dock="Top" TextWrapping="Wrap" Foreground="Gray"
-                   FontSize="11" Margin="0,0,0,6"/>
-        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-          <StackPanel x:Name="colors_panel" Margin="0,0,2,0"/>
-        </ScrollViewer>
+        <TabControl x:Name="color_modes">
+          <TabItem Header="Фильтры Revit">
+            <DockPanel Margin="3">
+              <WrapPanel DockPanel.Dock="Top" Margin="0,2,0,3">
+                <Button x:Name="colors_apply_button" Content="Применить (0)" FontWeight="SemiBold"
+                        Style="{StaticResource ColorsPrimary}" Padding="9,4" Margin="0,0,5,3"/>
+                <Button x:Name="visibility_only_button" Visibility="Collapsed" Padding="7,4" Margin="0,0,5,3"
+                        ToolTip="Применить только строки, в которых изменилась одна видимость"/>
+                <Button x:Name="colors_undo_button" Content="Отменить правки" Padding="7,4" Margin="0,0,0,3"/>
+              </WrapPanel>
+              <TextBlock x:Name="colors_state_label" DockPanel.Dock="Top" TextWrapping="Wrap" Margin="2,2,2,6"/>
+              <WrapPanel DockPanel.Dock="Top">
+                <Button x:Name="colors_add_button" Content="Добавить РБ" Padding="6,3" Margin="0,0,4,4"/>
+                <Button x:Name="colors_clear_button" Content="Выключить окраску" Padding="6,3" Margin="0,0,4,4"
+                        ToolTip="Переключает только фильтры окраски. Состав и настройки сохраняются."/>
+                <Button x:Name="colors_refresh_button" Content="↻" Padding="6,3" Margin="0,0,4,4"
+                        ToolTip="Обновить фильтры Revit"/>
+              </WrapPanel>
+              <DockPanel DockPanel.Dock="Top" Margin="0,1,0,3">
+                <Button x:Name="colors_list_button" DockPanel.Dock="Right" Padding="6,3" Margin="4,0,2,0"
+                        ToolTip="Показать все фильтры, чтобы вернуть РБ на быструю панель"/>
+                <TextBlock FontSize="12" Foreground="#455A64" VerticalAlignment="Center" TextWrapping="Wrap"
+                           Text="Галочка закрепляет РБ. Клик по названию меняет видимость. Цвет и процент — через «Применить»."/>
+              </DockPanel>
+              <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel>
+                  <Grid Margin="0,3,2,2" TextElement.FontSize="12" TextElement.Foreground="#546E7A">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="3.3*"/>
+                      <ColumnDefinition Width="32"/>
+                      <ColumnDefinition Width="*" MinWidth="48" MaxWidth="78"/>
+                      <ColumnDefinition Width="40"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="Видимость РБ" Margin="23,0,0,0" TextWrapping="Wrap"/>
+                    <TextBlock Grid.Column="1" Text="Цвет" HorizontalAlignment="Center"/>
+                    <TextBlock Grid.Column="2" Grid.ColumnSpan="2" Text="Прозрачность" HorizontalAlignment="Center"/>
+                  </Grid>
+                  <StackPanel x:Name="colors_panel" Margin="0,0,2,0"/>
+                  <Button x:Name="colors_take_button" Content="Сохранить цвета вида в профиль"
+                          ToolTip="Скопировать текущие цвета для добавления РБ на других видах" Margin="0,12,0,2" Padding="5,3"/>
+                </StackPanel>
+              </ScrollViewer>
+            </DockPanel>
+          </TabItem>
+          <TabItem Header="Временная подсветка">
+            <DockPanel Margin="3">
+              <WrapPanel DockPanel.Dock="Top">
+                <Button x:Name="colors_setup_button" Content="Настроить по моделям" Padding="6,3" Margin="0,0,4,4"/>
+                <Button x:Name="overlay_button" Content="Включить" Padding="6,3" Margin="0,0,0,4"/>
+              </WrapPanel>
+              <TextBlock DockPanel.Dock="Top" TextWrapping="Wrap" Margin="0,0,0,6"
+                         Text="СС · 2_КНК — ползунок меняет прозрачность коробов на этом виде. Остальные ползунки меняют подсветку."/>
+              <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel x:Name="overlay_panel"/>
+              </ScrollViewer>
+            </DockPanel>
+          </TabItem>
+        </TabControl>
       </DockPanel>
     </TabItem>
     <TabItem Header="Шаблоны">
